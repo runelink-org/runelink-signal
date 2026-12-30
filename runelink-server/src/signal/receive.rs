@@ -42,7 +42,9 @@ pub(super) async fn run(state: &AppState, signal: &Signal) {
             time::sleep(OUTAGE_DELAY).await;
             continue;
         }
-        if let Err(error) = receive(state, signal, &mut failed).await {
+        let received = receive(state, signal, &mut failed).await;
+        signal.set_connected(false);
+        if let Err(error) = received {
             log::warn!("Stopped receiving from Signal: {error}");
         }
         time::sleep(RETRY_DELAY).await;
@@ -72,6 +74,7 @@ async fn receive(
     // After connecting, so that changes from now on arrive as events
     sync(state, signal, aci).await?;
     log::info!("Receiving from Signal");
+    signal.set_connected(true);
     let mut checks = interval(CHECK_INTERVAL);
     let mut syncs = interval(SYNC_INTERVAL);
     loop {

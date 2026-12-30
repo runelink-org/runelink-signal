@@ -31,14 +31,16 @@ pub async fn create(
     match state.config.locality(&text_channel_ref.host) {
         Locality::Local => {
             let author = Requirement::Poster(new_message.author.clone());
-            state
+            let message = state
                 .actors
                 .create_message(
                     text_channel_ref.id,
                     new_message.clone(),
                     session.authorization().and(author),
                 )
-                .await
+                .await?;
+            state.wake_outbox();
+            Ok(message)
         }
         Locality::Remote(host) => federation::request!(
             state,
@@ -185,14 +187,16 @@ pub async fn delete(
 ) -> ApiResult<Message> {
     match target {
         MessageTarget::Local(location) => {
-            state
+            let message = state
                 .actors
                 .delete_message(
                     location.text_channel_id,
                     location.message_id,
                     session.authorization(),
                 )
-                .await
+                .await?;
+            state.wake_outbox();
+            Ok(message)
         }
         MessageTarget::Remote(message_ref) => federation::request!(
             state,
@@ -398,7 +402,7 @@ pub async fn update(
 ) -> ApiResult<Message> {
     match target {
         MessageTarget::Local(location) => {
-            state
+            let message = state
                 .actors
                 .update_message(
                     location.text_channel_id,
@@ -406,7 +410,9 @@ pub async fn update(
                     message_update.clone(),
                     session.authorization(),
                 )
-                .await
+                .await?;
+            state.wake_outbox();
+            Ok(message)
         }
         MessageTarget::Remote(message_ref) => federation::request!(
             state,

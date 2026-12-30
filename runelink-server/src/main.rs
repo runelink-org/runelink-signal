@@ -157,6 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             actors,
             presence,
             authorization_codes: AuthorizationCodes::default(),
+            signal: signal.clone(),
         };
         app_state.federation_ws_manager.set_state(app_state.clone());
         tokio::spawn(presence::run(app_state.clone(), presence_events));

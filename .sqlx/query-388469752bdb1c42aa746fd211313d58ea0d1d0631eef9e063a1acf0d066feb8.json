@@ -1,0 +1,141 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT signal_outbox.id AS \"id: MessageIdempotencyKey\",\n            signal_outbox.kind AS \"kind: OutboxKind\",\n            signal_outbox.body,\n            signal_outbox.is_sending,\n            signal_outbox.created_at < now() - CASE signal_outbox.kind\n                WHEN 'send' THEN interval '1 hour'\n                ELSE interval '1 day'\n            END AS \"is_expired!\",\n            messages.id AS \"message_id: MessageId\",\n            messages.text_channel_id AS \"text_channel_id: TextChannelId\",\n            signal_conversations.contact_aci,\n            signal_conversations.group_id,\n            signal_conversations.expires_in,\n            signal_conversations.is_stopped\n        FROM signal_outbox\n        JOIN messages ON messages.id = signal_outbox.message_id\n        JOIN dm_channels\n            ON dm_channels.text_channel_id = messages.text_channel_id\n        JOIN signal_conversations\n            ON signal_conversations.dm_channel_id = dm_channels.id\n        ORDER BY \"is_expired!\" DESC, signal_outbox.position\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: MessageIdempotencyKey",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_outbox",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind: OutboxKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signal_outbox",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "body",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signal_outbox",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "is_sending",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "signal_outbox",
+            "name": "is_sending"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "is_expired!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "message_id: MessageId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "text_channel_id: TextChannelId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "text_channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "contact_aci",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_conversations",
+            "name": "contact_aci"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "group_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signal_conversations",
+            "name": "group_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "expires_in",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "signal_conversations",
+            "name": "expires_in"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "is_stopped",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "signal_conversations",
+            "name": "is_stopped"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      null,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "388469752bdb1c42aa746fd211313d58ea0d1d0631eef9e063a1acf0d066feb8"
+}

@@ -58,7 +58,7 @@ pub struct Quote {
 /// Text in which mentions still need names.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Text {
-    body: String,
+    pub body: String,
     mentions: Vec<Mention>,
 }
 

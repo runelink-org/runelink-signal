@@ -19,6 +19,7 @@ pub use envelope::{Event, Message, Text};
 pub use events::{Events, count_missed};
 pub use process::{Process, run as run_process};
 pub use roster::{Contact, Group};
+pub use send::{NewText, Outcome, Version};
 
 use super::Aci;
 
@@ -26,6 +27,7 @@ mod envelope;
 mod events;
 mod process;
 mod roster;
+mod send;
 
 /// How long commands that only read signal-cli's own data may take.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -58,7 +60,8 @@ pub enum Error {
     /// signal-cli did what it was asked is unknown.
     #[error("the connection with signal-cli broke: {0}")]
     Interrupted(String),
-    #[error("signal-cli refused a command: {} ({})", .0.message, .0.code)]
+    // Without its message, which can have phone numbers in it
+    #[error("signal-cli refused a command with code {}", .0.code)]
     Refused(RpcError),
     #[error("signal-cli sent something unexpected: {0}")]
     Unexpected(String),
@@ -70,6 +73,8 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    #[serde(default)]
+    data: Option<Value>,
 }
 
 #[derive(Deserialize)]

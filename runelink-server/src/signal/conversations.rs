@@ -79,7 +79,7 @@ pub(super) async fn sync(
             queries::signal::update_conversation(
                 &state.db_pool,
                 *id,
-                None,
+                contact_refusal(contact),
                 contact.expires_in,
             )
             .await?;
@@ -299,10 +299,20 @@ async fn create_one_to_one(
     .await?;
     let contacts = signal.cli.contacts(aci).await?;
     let known = contacts.iter().find(|known| known.aci == contact);
-    let expires_in = known.map_or(0, |known| known.expires_in);
-    queries::signal::update_conversation(&state.db_pool, id, None, expires_in)
-        .await?;
+    queries::signal::update_conversation(
+        &state.db_pool,
+        id,
+        known.and_then(contact_refusal),
+        known.map_or(0, |known| known.expires_in),
+    )
+    .await?;
     Ok(dm_channel)
+}
+
+fn contact_refusal(contact: &Contact) -> Option<&'static str> {
+    contact
+        .is_blocked
+        .then_some("You blocked this contact in Signal")
 }
 
 async fn sync_group(

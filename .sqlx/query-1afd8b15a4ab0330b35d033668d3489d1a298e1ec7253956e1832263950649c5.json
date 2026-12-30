@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE signal_outbox SET is_sending = $2\n        WHERE id = $1 AND is_sending <> $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1afd8b15a4ab0330b35d033668d3489d1a298e1ec7253956e1832263950649c5"
+}

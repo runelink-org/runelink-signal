@@ -10,7 +10,8 @@ use std::{
 
 use runelink_client::requests;
 use runelink_types::{
-    ClientWsReply, ClientWsRequest, DmChannel, Message, UserRef,
+    ClientWsReply, ClientWsRequest, DmChannel, Message, MessageUpdate,
+    NewMessage, UserRef,
     dm_channel::{DmChannelMember, DmChannelRole},
 };
 use serde_json::{Value, json};
@@ -75,6 +76,25 @@ impl Signal {
         let state = format!("{}/state", self.url);
         let response = self.http.get(state).send().await.unwrap();
         response.json().await.unwrap()
+    }
+
+    /// The messages with this text that Signal has.
+    async fn messages(&self, text: &str) -> Vec<Value> {
+        let state = self.state().await;
+        let messages = state["messages"].as_array().unwrap();
+        messages
+            .iter()
+            .filter(|message| message["text"] == text)
+            .cloned()
+            .collect()
+    }
+
+    /// Waits until Signal has a message with this text.
+    async fn wait_for_message(&self, text: &str) -> Value {
+        wait_for(&format!("{text} in Signal"), async || {
+            self.messages(text).await.pop()
+        })
+        .await
     }
 }
 
@@ -235,6 +255,76 @@ impl Setup {
                 .find(|message| message.content.body() == Some(text))
         })
         .await
+    }
+
+    async fn send(&self, chat: &DmChannel, text: &str) -> Message {
+        self.me.send(&chat.text_channel_ref(), text).await
+    }
+
+    async fn reply(&self, to: &Message, text: &str) -> Message {
+        let new_message = NewMessage {
+            reply_to: Some(to.id),
+            ..self.new_message(text)
+        };
+        request!(
+            self.me,
+            ClientWsRequest::MessagesCreate {
+                text_channel_ref: to.text_channel_ref(),
+                new_message,
+                mark_read: false,
+            },
+            ClientWsReply::MessagesCreate(message) => message
+        )
+    }
+
+    fn new_message(&self, text: &str) -> NewMessage {
+        NewMessage {
+            author: self.me.user_ref.clone(),
+            body: text.into(),
+            reply_to: None,
+            metadata: None,
+            attachments: Vec::new(),
+            idempotency_key: None,
+            profile_id: None,
+            displayed_created_at: None,
+        }
+    }
+
+    /// Whether sending in a chat is refused.
+    async fn is_refused(&self, chat: &DmChannel) -> bool {
+        let request = ClientWsRequest::MessagesCreate {
+            text_channel_ref: chat.text_channel_ref(),
+            new_message: self.new_message("Anyone?"),
+            mark_read: false,
+        };
+        self.me.request(request).await.is_err()
+    }
+
+    async fn edit(&self, message: &Message, text: &str) -> Message {
+        let message_update = MessageUpdate {
+            body: Some(text.into()),
+            metadata: None,
+            attachments: None,
+            expected_updated_at: message.updated_at,
+        };
+        request!(
+            self.me,
+            ClientWsRequest::MessagesUpdate {
+                message_ref: message.to_ref(),
+                message_update,
+            },
+            ClientWsReply::MessagesUpdate(message) => message
+        )
+    }
+
+    async fn delete(&self, message: &Message) {
+        request!(
+            self.me,
+            ClientWsRequest::MessagesDelete {
+                message_ref: message.to_ref(),
+            },
+            ClientWsReply::MessagesDelete(_) => ()
+        );
     }
 }
 
@@ -437,8 +527,16 @@ async fn signal_messages_disappear() {
         .await;
     setup.signal.say("ben", "Burn after reading").await;
     let ben = setup.chat("Ben Sample").await;
-    setup.wait_for_message(&ben, "Burn after reading").await;
+    let secret = setup.wait_for_message(&ben, "Burn after reading").await;
     setup.wait_for_texts(&ben, &[]).await;
+
+    // So do those that are sent here
+    let mine = setup.send(&ben, "This too").await;
+    setup.signal.wait_for_message("This too").await;
+    setup.wait_for_texts(&ben, &[]).await;
+    let ids = setup.me.messages(&ben.text_channel_ref()).await;
+    let ids = ids.iter().map(|message| message.id).collect::<Vec<_>>();
+    assert_eq!(ids, [mine.id, secret.id]);
 }
 
 #[tokio::test]
@@ -499,4 +597,128 @@ async fn signal_messages_arrive_once_whatever_fails() {
         texts.eq(expected).then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn messages_are_sent_to_signal() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    let hi = setup.wait_for_message(&ben, "Hi").await;
+
+    let reply = setup.reply(&hi, "Helo").await;
+    let sent = signal.wait_for_message("Helo").await;
+    assert_eq!(sent["chat"], json!({ "with": "ben" }));
+    assert_eq!(sent["quotes"], "");
+    let edited = setup.edit(&reply, "Hello").await;
+    let edited_twice = setup.edit(&edited, "Hello!").await;
+    let sent = signal.wait_for_message("Hello!").await;
+    assert_eq!(sent["sent_at"].as_array().unwrap().len(), 3);
+    setup.delete(&edited_twice).await;
+    wait_for("the deletion", async || {
+        let messages = signal.messages("Hello!").await;
+        (messages[0]["deleted"] == true).then_some(())
+    })
+    .await;
+
+    // They are found again when others answer them
+    let climbing = setup.chat("Climbing").await;
+    let question = setup.send(&climbing, "Tomorrow?").await;
+    signal.wait_for_message("Tomorrow?").await;
+    signal
+        .act(json!({
+            "action": "say", "from": "cara", "to": "Climbing", "text": "Yes",
+            "quote": "Tomorrow?",
+        }))
+        .await;
+    let answer = setup.wait_for_message(&climbing, "Yes").await;
+    assert_eq!(answer.reply_to, Some(question.id));
+
+    signal
+        .act(json!({
+            "action": "announcements", "group": "Climbing", "on": true,
+        }))
+        .await;
+    wait_for("the refusal", async || {
+        setup.is_refused(&climbing).await.then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn failures_to_send_to_signal_are_told() {
+    const NOT_SENT: &str = "This message may not have been sent. Check on \
+                            your phone before you try again.";
+
+    let mut setup = Setup::new().await;
+    setup.signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    setup.wait_for_texts(&ben, &["Hi"]).await;
+    for (fault, notice, sent) in [
+        (
+            "rate_limit",
+            "This message wasn't sent: Signal limits how much can be sent, so \
+             try again later.",
+            0,
+        ),
+        (
+            "unregistered",
+            "This message wasn't sent: they no longer have a Signal account.",
+            0,
+        ),
+        ("network_failure", NOT_SENT, 0),
+        ("crash_before_send", NOT_SENT, 0),
+        // Not sent again, although nobody told that it was sent
+        ("crash_after_send", NOT_SENT, 1),
+    ] {
+        setup.signal.fault(fault).await;
+        let message = setup.send(&ben, fault).await;
+        let told = wait_for(&format!("the notice about {fault}"), async || {
+            let messages = setup.me.messages(&ben.text_channel_ref()).await;
+            messages
+                .into_iter()
+                .find(|notice| notice.reply_to == Some(message.id))
+        })
+        .await;
+        assert_eq!(told.content.body(), Some(notice));
+        assert_eq!(told.author.unwrap().name, "signal");
+        // Once signal-cli is back
+        let next = format!("after {fault}");
+        setup.send(&ben, &next).await;
+        setup.signal.wait_for_message(&next).await;
+        assert_eq!(setup.signal.messages(fault).await.len(), sent);
+    }
+
+    // Stopping in the middle of sending is no different
+    setup.signal.fault("slow_send").await;
+    let message = setup.send(&ben, "Slow").await;
+    setup.signal.wait_for_message("Slow").await;
+    setup.adapter.kill();
+    setup.adapter.run().await;
+    wait_for("the notice", async || {
+        let request = ClientWsRequest::MessagesGetByTextChannel {
+            text_channel_ref: ben.text_channel_ref(),
+            page: Default::default(),
+        };
+        let Ok(ClientWsReply::MessagesGetByTextChannel(page)) =
+            setup.me.request(request).await
+        else {
+            return None;
+        };
+        page.messages
+            .into_iter()
+            .find(|notice| notice.reply_to == Some(message.id))
+    })
+    .await;
+    assert_eq!(setup.signal.messages("Slow").await.len(), 1);
+
+    let climbing = setup.chat("Climbing").await;
+    setup.signal.fault("partial_send").await;
+    setup.send(&climbing, "Hi all").await;
+    setup
+        .wait_for_message(&climbing, "This message didn't reach 1 of 3 people.")
+        .await;
 }

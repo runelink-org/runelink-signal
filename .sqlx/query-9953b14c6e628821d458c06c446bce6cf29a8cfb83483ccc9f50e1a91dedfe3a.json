@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO signal_messages (\n            dm_channel_id, author_aci, sent_at, message_id\n        )\n        SELECT dm_channel_id, author_aci, $2, message_id FROM signal_messages\n        WHERE message_id = $1\n        LIMIT 1\n        ON CONFLICT DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9953b14c6e628821d458c06c446bce6cf29a8cfb83483ccc9f50e1a91dedfe3a"
+}

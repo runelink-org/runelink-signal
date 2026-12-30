@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE signal_messages SET is_rewritten = TRUE WHERE message_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8fb99262e3b2b15e8cf07002894f8695cd6fba753b2711561300f578dfa888e3"
+}

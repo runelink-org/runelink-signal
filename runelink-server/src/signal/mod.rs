@@ -8,8 +8,16 @@
 //! - [`link`](mod@link) links the account.
 //! - [`receive`] applies what happens in Signal, in order, for which
 //!   [`messages`] has the messages.
+//! - [`outbox`] sends what the person does here.
+//! - [`notices`] is what this host itself tells the person.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use futures_util::future::join_all;
 use runelink_types::UserRef;
@@ -25,10 +33,13 @@ mod conversations;
 mod link;
 mod markdown;
 mod messages;
+mod notices;
+mod outbox;
 mod receive;
 
 pub use link::link;
 pub use messages::Import;
+pub use outbox::record;
 
 /// How long to wait before trying again after something failed.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -49,6 +60,10 @@ pub struct SignalConfig {
 pub struct Signal {
     pub config: SignalConfig,
     cli: cli::Client,
+    /// Whether signal-cli has the account, and what happens in Signal arrives.
+    connected: AtomicBool,
+    /// Told when there is something new to send, or it can be sent again.
+    pub outbox: Notify,
     /// Told when a new message will disappear.
     expirations: Notify,
 }
@@ -57,9 +72,20 @@ impl Signal {
     pub fn new(config: SignalConfig) -> reqwest::Result<Self> {
         Ok(Self {
             cli: cli::Client::new(config.cli.port)?,
+            connected: AtomicBool::new(false),
+            outbox: Notify::new(),
             expirations: Notify::new(),
             config,
         })
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Relaxed);
+        self.outbox.notify_one();
     }
 }
 
@@ -106,6 +132,10 @@ fn shorten(text: String, max_chars: usize, note: &str) -> String {
 /// Runs signal-cli and keeps this host in step with it, for as long as the
 /// host runs.
 pub async fn run(state: AppState, signal: Arc<Signal>) {
+    while let Err(error) = notices::create_user(&state).await {
+        log::error!("Couldn't create the user for notices: {error}");
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
     // Until signal-cli is stopped for good, and what it still had is applied
     tokio::select! {
         _ = async {
@@ -114,7 +144,12 @@ pub async fn run(state: AppState, signal: Arc<Signal>) {
                 receive::run(&state, &signal),
             )
         } => {}
-        () = messages::expire(&state, &signal) => {}
+        _ = async {
+            tokio::join!(
+                outbox::run(&state, &signal),
+                messages::expire(&state, &signal),
+            )
+        } => {}
     }
 }
 

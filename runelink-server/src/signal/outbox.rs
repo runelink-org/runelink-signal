@@ -1,0 +1,339 @@
+//! Sends what the person does here to Signal.
+//!
+//! The channel actor stores what to send along with the change itself, so that
+//! neither exists without the other, and nobody waits for Signal. This then
+//! sends it, one at a time and in order. Nothing is sent again unless it surely
+//! wasn't sent, since a message that arrives twice can't be explained to
+//! others, while the person can be told about one that may be missing.
+
+use runelink_types::{
+    dm_channel::DmChannelId,
+    message::{Message, NewMessage},
+};
+use sqlx::PgConnection;
+use time::{Duration, OffsetDateTime};
+use tokio::time::{sleep, timeout};
+
+use super::{
+    Aci, RETRY_DELAY, Result, Signal,
+    cli::{NewText, Outcome, Version},
+    notices,
+};
+use crate::{
+    auth::Authorization,
+    error::{ApiError, ApiResult},
+    queries::{
+        self,
+        signal::{OutboxItem, OutboxKind},
+    },
+    state::AppState,
+};
+
+/// For how long, and how often, Signal's apps accept changes to a message.
+const MAX_CHANGE_AGE: Duration = Duration::DAY;
+const MAX_VERSIONS: usize = 11;
+
+const STOPPED: &str = "someone else may have this contact's phone number now";
+
+/// How often to look for something to send without being told.
+const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Store what to tell Signal about a change that the person just made to a
+/// message in a DM channel, or refuse it.
+pub async fn record(
+    conn: &mut PgConnection,
+    dm_channel_id: DmChannelId,
+    kind: OutboxKind,
+    message: &Message,
+) -> ApiResult<()> {
+    let refuse = |reason: &str| Err(ApiError::BadRequest(reason.into()));
+    let Some(conversation) =
+        queries::signal::find_conversation(&mut *conn, dm_channel_id).await?
+    else {
+        return refuse("Nobody reads messages in this DM channel");
+    };
+    if let Some(refusal) = conversation.refusal {
+        return Err(ApiError::BadRequest(refusal));
+    }
+    if conversation.is_stopped {
+        return Err(ApiError::BadRequest(format!(
+            "Nothing is sent here, since {STOPPED}"
+        )));
+    }
+    if kind != OutboxKind::Delete && !message.attachments.is_empty() {
+        return refuse(
+            "Files can't be sent to Signal from here, so send them from your \
+             phone",
+        );
+    }
+    if kind == OutboxKind::Send {
+        let now = unix_millis(OffsetDateTime::now_utc());
+        queries::signal::insert_own_message(
+            &mut *conn,
+            dm_channel_id,
+            message.id,
+            now,
+        )
+        .await?;
+    } else {
+        if kind == OutboxKind::Delete
+            && queries::signal::is_unsent(&mut *conn, message.id).await?
+        {
+            return queries::signal::forget_message(conn, message.id).await;
+        }
+        let versions =
+            queries::signal::get_versions(&mut *conn, message.id).await?;
+        let sent_at =
+            message.displayed_created_at.unwrap_or(message.created_at);
+        let is_recent = sent_at > OffsetDateTime::now_utc() - MAX_CHANGE_AGE;
+        match kind {
+            // Only this host has it, such as if sending it failed
+            OutboxKind::Delete if versions.is_empty() => return Ok(()),
+            _ if versions.is_empty() => {
+                return refuse(
+                    "This message wasn't sent, so send a new one instead",
+                );
+            }
+            OutboxKind::Delete if !is_recent => {
+                return refuse(
+                    "Signal only deletes messages for everyone within a day",
+                );
+            }
+            OutboxKind::Edit if !is_recent => {
+                return refuse("Signal only allows edits within a day");
+            }
+            OutboxKind::Edit if versions.len() >= MAX_VERSIONS => {
+                return refuse("Signal only allows ten edits of a message");
+            }
+            OutboxKind::Edit
+                if queries::signal::is_rewritten(&mut *conn, message.id)
+                    .await? =>
+            {
+                return refuse(
+                    "Signal has this message without what was added here, such \
+                     as names, so edit it on your phone",
+                );
+            }
+            _ => {}
+        }
+    }
+    let body = match kind {
+        OutboxKind::Delete => None,
+        _ => message.content.body(),
+    };
+    queries::signal::insert_outbox(conn, message.id, kind, body).await
+}
+
+/// Sends what is in the outbox, for as long as the host runs.
+pub(super) async fn run(state: &AppState, signal: &Signal) {
+    loop {
+        match send_next(state, signal).await {
+            Ok(true) => {}
+            // A request that was dropped halfway tells nobody, and nor does
+            // a message that waited for too long
+            Ok(false) => {
+                let _ = timeout(CHECK_INTERVAL, signal.outbox.notified()).await;
+            }
+            Err(error) => {
+                log::warn!("Couldn't send to Signal: {error}");
+                sleep(RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+/// Returns whether there was anything to send.
+async fn send_next(state: &AppState, signal: &Signal) -> Result<bool> {
+    let pool = &state.db_pool;
+    let Some(aci) = queries::signal::find_account(pool).await? else {
+        return Ok(false);
+    };
+    let Some(item) = queries::signal::next_in_outbox(pool).await? else {
+        return Ok(false);
+    };
+    // Nothing else sends, so it was interrupted
+    if item.is_sending {
+        finish(state, signal, &item, Outcome::Unknown).await?;
+        return Ok(true);
+    }
+    let refusal = if item.is_expired {
+        Some(match item.kind {
+            OutboxKind::Send => {
+                "it waited for over an hour, so send it again if you still \
+                 want to"
+            }
+            _ => "it waited for over a day, so make it on your phone",
+        })
+    } else {
+        item.is_stopped.then_some(STOPPED)
+    };
+    if let Some(reason) = refusal {
+        finish(state, signal, &item, Outcome::Refused(reason)).await?;
+        return Ok(true);
+    }
+    // signal-cli may not have loaded the account, and then must not be asked to
+    // use it
+    if !signal.is_connected() {
+        return Ok(false);
+    }
+    // It may have been cancelled in between
+    if !queries::signal::set_sending(pool, item.id, true).await? {
+        return Ok(true);
+    }
+    match send(state, signal, aci, &item).await {
+        Ok(outcome) => finish(state, signal, &item, outcome).await?,
+        // Nothing was sent, as only getting there failed
+        Err(error) => {
+            queries::signal::set_sending(pool, item.id, false).await?;
+            return Err(error);
+        }
+    }
+    Ok(true)
+}
+
+/// Fails only if nothing was sent.
+async fn send(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    item: &OutboxItem,
+) -> Result<Outcome> {
+    let mut conn = state.db_pool.acquire().await.map_err(ApiError::from)?;
+    let versions =
+        queries::signal::get_versions(&mut *conn, item.message_id).await?;
+    let Some(latest) = versions.last().copied() else {
+        return Ok(Outcome::Refused("it changes a message that wasn't sent"));
+    };
+    let Some(text) = &item.body else {
+        drop(conn);
+        return Ok(signal.cli.delete(aci, &item.chat, latest.sent_at).await?);
+    };
+    let host = state.config.public_host();
+    let message =
+        queries::messages::get_by_id(&mut *conn, host, item.message_id).await?;
+    let mut quote = None;
+    if let Some(quoted_id) = message.reply_to {
+        // Nothing if Signal doesn't have it
+        let versions =
+            queries::signal::get_versions(&mut *conn, quoted_id).await?;
+        quote = versions.last().copied();
+    }
+    drop(conn);
+    let version = match item.kind {
+        OutboxKind::Send => {
+            // signal-cli only takes times in the past, and it was now
+            let wait =
+                latest.sent_at + 1 - unix_millis(OffsetDateTime::now_utc());
+            if let Ok(wait @ 1..) = u64::try_from(wait) {
+                let wait = std::time::Duration::from_millis(wait);
+                sleep(wait).await;
+            }
+            Version::First {
+                sent_at: latest.sent_at,
+            }
+        }
+        _ => Version::Next {
+            replaces: latest.sent_at,
+        },
+    };
+    let new = NewText {
+        chat: &item.chat,
+        text,
+        quote,
+        version,
+    };
+    Ok(signal.cli.send(aci, new).await?)
+}
+
+/// Tell the person if something went wrong, and forget what was to be sent.
+async fn finish(
+    state: &AppState,
+    signal: &Signal,
+    item: &OutboxItem,
+    outcome: Outcome,
+) -> Result<()> {
+    let subject = match item.kind {
+        OutboxKind::Send => "This message",
+        OutboxKind::Edit => "The edit of this message",
+        OutboxKind::Delete => "The deletion of this message",
+    };
+    let notice = match &outcome {
+        Outcome::Sent { missed: 0, .. } => None,
+        Outcome::Sent { missed, total, .. } => Some(format!(
+            "{subject} didn't reach {missed} of {total} people."
+        )),
+        Outcome::Refused(reason) => {
+            Some(format!("{subject} wasn't sent: {reason}."))
+        }
+        Outcome::Misdirected => Some(format!(
+            "{subject} may have gone to another Signal account that has this \
+             contact's phone number now. That may be someone else, so nothing \
+             more is sent here. If it is them, write to their new account."
+        )),
+        Outcome::Unknown => Some(format!(
+            "{subject} may not have been sent. Check on your phone before you \
+             try again."
+        )),
+    };
+    if let Some(body) = notice {
+        let notice = NewMessage {
+            author: notices::user_ref(state),
+            body,
+            reply_to: Some(item.message_id),
+            metadata: None,
+            attachments: Vec::new(),
+            // So that one that was interrupted here isn't repeated
+            idempotency_key: Some(item.id),
+            profile_id: None,
+            displayed_created_at: None,
+        };
+        let created = state
+            .actors
+            .create_message(item.text_channel_id, notice, Authorization::host())
+            .await;
+        match created {
+            Ok(_) | Err(ApiError::DuplicateMessage(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut tx = state.db_pool.begin().await.map_err(ApiError::from)?;
+    match (item.kind, outcome) {
+        (OutboxKind::Send, Outcome::Refused(_)) => {
+            queries::signal::forget_message(&mut tx, item.message_id).await?;
+        }
+        (_, Outcome::Misdirected) => {
+            queries::signal::stop_conversation(&mut *tx, &item.chat).await?;
+        }
+        (OutboxKind::Edit, Outcome::Sent { sent_at, .. }) => {
+            queries::signal::insert_own_version(
+                &mut *tx,
+                item.message_id,
+                sent_at,
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    let expires = item.kind == OutboxKind::Send && item.expires_in > 0;
+    if expires {
+        let expires_at = OffsetDateTime::now_utc()
+            + Duration::seconds(item.expires_in.into());
+        queries::signal::insert_expiration(
+            &mut *tx,
+            item.message_id,
+            expires_at,
+        )
+        .await?;
+    }
+    queries::signal::delete_from_outbox(&mut *tx, item.id).await?;
+    tx.commit().await.map_err(ApiError::from)?;
+    if expires {
+        signal.expirations.notify_one();
+    }
+    Ok(())
+}
+
+fn unix_millis(time: OffsetDateTime) -> i64 {
+    // Fits for hundreds of millions of years
+    (time.unix_timestamp_nanos() / 1_000_000) as i64
+}
