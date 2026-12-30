@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use runelink_types::{ClientWsRequest, Message, MessageUpdate};
+use runelink_types::{
+    ClientWsRequest, DmChannel, Message, MessageUpdate, NewMessage,
+};
 use serde_json::{Value, json};
 use tokio::time;
 
@@ -192,8 +194,11 @@ async fn signal_events_that_make_no_sense_are_skipped() {
     setup.signal.say("ben", "After").await;
     let ben = setup.chat("Ben Sample").await;
     setup.wait_for_texts(&ben, &["After"]).await;
-    let chats = setup.me.dm_channels().await;
-    assert_eq!(chats.len(), 3, "{chats:?}");
+    let notices = setup.chat("Signal").await;
+    let notice = "Something from Signal couldn't be added here. Open Signal \
+                  on your phone to see it.";
+    setup.wait_for_texts(&notices, &[notice]).await;
+    assert_eq!(setup.me.dm_channels().await.len(), 4);
 }
 
 /// Someone joins, writes, and leaves before this host asks who is there.
@@ -362,6 +367,18 @@ async fn signal_texts_are_not_markdown() {
 }
 
 impl Setup {
+    async fn is_reply_refused(&self, to: &Message, text: &str) -> bool {
+        let request = ClientWsRequest::MessagesCreate {
+            text_channel_ref: to.text_channel_ref(),
+            new_message: NewMessage {
+                reply_to: Some(to.id),
+                ..self.new_message(text)
+            },
+            mark_read: false,
+        };
+        self.me.request(request).await.is_err()
+    }
+
     /// Whether changing a message's text is refused.
     async fn is_edit_refused(&self, message: &Message, text: &str) -> bool {
         let request = ClientWsRequest::MessagesUpdate {
@@ -550,4 +567,66 @@ async fn signal_messages_dont_wait_for_long() {
     for text in ["Lunch now?", "Brunch?"] {
         assert_eq!(signal.messages(text).await.len(), 0);
     }
+}
+
+/// Nothing goes to or comes from someone whose safety number changed until the
+/// person confirms that it is them.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_waits_for_safety_numbers() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    let change = async |who: &str| {
+        signal
+            .act(json!({ "action": "change_safety_number", "who": who }))
+            .await;
+    };
+    let warnings = async |chat: &DmChannel, count: usize| {
+        wait_for("the warnings", async || {
+            let messages = setup.me.messages(&chat.text_channel_ref()).await;
+            let warnings = messages.into_iter().filter(|message| {
+                message.content.body().is_some_and(|body| {
+                    body.starts_with("Your safety number with")
+                })
+            });
+            // The latest first
+            let warnings = warnings.collect::<Vec<_>>();
+            (warnings.len() == count).then_some(warnings)
+        })
+        .await
+    };
+
+    change("ben").await;
+    let secret = setup.send(&ben, "Secret").await;
+    let notice = setup.notice(&secret).await;
+    assert!(notice.contains("their safety number changed"), "{notice}");
+    warnings(&ben, 1).await;
+    change("ben").await;
+    signal.say("ben", "New phone").await;
+    let warnings_to_ben = warnings(&ben, 2).await;
+    let [latest, first] = warnings_to_ben.as_slice() else {
+        panic!("there are two warnings");
+    };
+    assert!(setup.is_reply_refused(latest, "ok").await);
+    assert!(setup.is_reply_refused(first, "trust").await);
+    let texts = setup.texts(&ben).await;
+    assert!(!texts.contains(&"New phone".into()), "{texts:?}");
+
+    setup.reply(latest, "Trust").await;
+    setup.wait_for_message(&ben, "New phone").await;
+    setup.send(&ben, "There you are").await;
+    signal.wait_for_message("There you are").await;
+    for unsent in ["Secret", "Trust"] {
+        assert_eq!(signal.messages(unsent).await.len(), 0);
+    }
+
+    // Others in a group still get what one of them doesn't
+    change("cara").await;
+    let climbing = setup.chat("Climbing").await;
+    setup.send(&climbing, "Hi all").await;
+    signal.wait_for_message("Hi all").await;
+    let cara = setup.chat("Cara Mock").await;
+    warnings(&cara, 1).await;
 }

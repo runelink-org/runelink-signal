@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT aci, missing_since, lost_at FROM signal_account",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "aci",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_account",
+            "name": "aci"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "missing_since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "signal_account",
+            "name": "missing_since"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lost_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "signal_account",
+            "name": "lost_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "7fc33c77b12c1774eaa3064300f48839a26272dd56928308514599dd18a9b49e"
+}

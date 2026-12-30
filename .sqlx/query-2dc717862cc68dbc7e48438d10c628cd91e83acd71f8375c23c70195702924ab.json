@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE signal_account SET lost_at = CASE WHEN $1 THEN now() END",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2dc717862cc68dbc7e48438d10c628cd91e83acd71f8375c23c70195702924ab"
+}

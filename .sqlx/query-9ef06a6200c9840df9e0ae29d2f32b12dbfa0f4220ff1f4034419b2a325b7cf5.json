@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT is_stopped, CASE\n            WHEN EXISTS (\n                SELECT FROM signal_account WHERE lost_at IS NOT NULL\n            )\n            THEN 'This host can''t use your Signal account right now'\n            ELSE refusal\n        END AS refusal\n        FROM signal_conversations\n        WHERE dm_channel_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_stopped",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "signal_conversations",
+            "name": "is_stopped"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "refusal",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "9ef06a6200c9840df9e0ae29d2f32b12dbfa0f4220ff1f4034419b2a325b7cf5"
+}

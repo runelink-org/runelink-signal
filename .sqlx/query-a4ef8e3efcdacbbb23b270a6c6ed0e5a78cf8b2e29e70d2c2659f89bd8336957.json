@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT aci, fingerprint, messages.id AS \"message_id: MessageId\",\n            text_channel_id AS \"text_channel_id: TextChannelId\"\n        FROM signal_new_keys\n        JOIN messages ON messages.id = message_id\n        WHERE is_confirmed\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "aci",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_new_keys",
+            "name": "aci"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "fingerprint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signal_new_keys",
+            "name": "fingerprint"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "message_id: MessageId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "text_channel_id: TextChannelId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "text_channel_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a4ef8e3efcdacbbb23b270a6c6ed0e5a78cf8b2e29e70d2c2659f89bd8336957"
+}

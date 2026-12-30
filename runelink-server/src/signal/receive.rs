@@ -7,14 +7,19 @@
 
 use std::time::Duration;
 
-use tokio::time::{self, Instant, Interval, MissedTickBehavior};
+use time::OffsetDateTime;
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep};
 
 use super::{
     Aci, Error, RETRY_DELAY, Result, Signal,
     cli::{self, Event, count_missed},
-    conversations, messages,
+    conversations, markdown, messages, notices, safety,
 };
-use crate::{ops, queries, state::AppState};
+use crate::{
+    ops,
+    queries::{self, signal::Account},
+    state::AppState,
+};
 
 /// How often to check that signal-cli still has the account, since it doesn't
 /// tell when the phone removes it.
@@ -26,7 +31,29 @@ const MAX_ATTEMPTS: u32 = 3;
 /// How long to wait before checking again whether something is still down.
 const OUTAGE_DELAY: Duration = Duration::from_secs(15);
 
+const SKIPPED: &str = "Something from Signal couldn't be added here. Open \
+                       Signal on your phone to see it.";
+
+/// What the person is told if signal-cli lacks the account, which looks the
+/// same whether Signal can't be reached or the phone removed it.
+const LOST: &str = "This host can't use your Signal account, so nothing \
+                    arrives here or is sent from here. Either it can't reach \
+                    Signal, which should pass, or your phone no longer has it \
+                    under Linked devices, from where Signal also removes what \
+                    wasn't used for 45 days. If it is gone there, run \
+                    `runelink-server link-signal` where the host runs. Your \
+                    messages here are kept.";
+const FOUND: &str = "This host can use your Signal account again.";
+
+/// How long signal-cli may lack the account, such as while it can't reach
+/// Signal, before the person is told.
+const LOST_AFTER: time::Duration = time::Duration::minutes(1);
+
 const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// signal-cli only asks for someone's new key after it tells that it doesn't
+/// trust it.
+const NEW_KEY_DELAY: Duration = Duration::from_secs(3);
 
 /// Receives until this host stops, after what signal-cli had left.
 pub(super) async fn run(state: &AppState, signal: &Signal) {
@@ -39,7 +66,7 @@ pub(super) async fn run(state: &AppState, signal: &Signal) {
                 "Waiting for the database and {} before receiving from Signal",
                 signal.config.user.host
             );
-            time::sleep(OUTAGE_DELAY).await;
+            sleep(OUTAGE_DELAY).await;
             continue;
         }
         let received = receive(state, signal, &mut failed).await;
@@ -47,7 +74,7 @@ pub(super) async fn run(state: &AppState, signal: &Signal) {
         if let Err(error) = received {
             log::warn!("Stopped receiving from Signal: {error}");
         }
-        time::sleep(RETRY_DELAY).await;
+        sleep(RETRY_DELAY).await;
     }
 }
 
@@ -82,11 +109,8 @@ async fn receive(
             event = events.next() => {
                 let (id, event) = event?;
                 let missed = count_missed(last_event_id.as_deref(), &id);
-                if missed > 0 {
-                    log::error!(
-                        "{missed} Signal events are lost, since signal-cli \
-                         only keeps the latest"
-                    );
+                if matches!(event, Some(Event::Untrusted)) {
+                    syncs.reset_after(NEW_KEY_DELAY);
                 }
                 if let Some(event) = event
                     && let Err(error) = apply(state, signal, aci, event).await
@@ -104,6 +128,16 @@ async fn receive(
                         return Err(error);
                     }
                     log::error!("Skipping a Signal event: {error}");
+                    notices::send_some(state, signal, SKIPPED).await?;
+                }
+                if missed > 0 {
+                    log::error!("{missed} Signal events are lost");
+                    let notice = format!(
+                        "{missed} things from Signal didn't arrive here, such \
+                         as messages, as there were too many at once. Open \
+                         Signal on your phone to see them."
+                    );
+                    notices::send_some(state, signal, &notice).await?;
                 }
                 queries::signal::set_last_event_id(&state.db_pool, &id)
                     .await?;
@@ -125,7 +159,11 @@ async fn receive(
 /// Mirrors contacts and groups. If only some of that works, the rest is tried
 /// again later.
 async fn sync(state: &AppState, signal: &Signal, aci: Aci) -> Result<()> {
-    match conversations::sync(state, signal, aci).await {
+    let synced = match conversations::sync(state, signal, aci).await {
+        Ok(()) => safety::check(state, signal, aci).await,
+        failed => failed,
+    };
+    match synced {
         Err(error) if !is_outage(state, signal, &error).await => {
             log::error!("Couldn't mirror all contacts and groups: {error}");
             Ok(())
@@ -145,7 +183,7 @@ async fn is_outage(state: &AppState, signal: &Signal, error: &Error) -> bool {
 
 /// Ticks after each period, but not at once.
 fn interval(period: Duration) -> Interval {
-    let mut interval = time::interval_at(Instant::now() + period, period);
+    let mut interval = interval_at(Instant::now() + period, period);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval
 }
@@ -156,11 +194,13 @@ async fn find_account(
     state: &AppState,
     signal: &Signal,
 ) -> Result<Option<Aci>> {
-    let Some(aci) = queries::signal::find_account(&state.db_pool).await? else {
+    let Some(account) = queries::signal::find_account(&state.db_pool).await?
+    else {
         return Ok(None);
     };
+    let aci = account.aci;
     if signal.cli.accounts().await?.contains(&aci) {
-        queries::signal::set_missing(&state.db_pool, false).await?;
+        found(state, signal, account).await?;
         return Ok(Some(aci));
     }
     // It may only have been left out because Signal couldn't be reached
@@ -168,8 +208,45 @@ async fn find_account(
         signal.cli.restart();
         return Ok(None);
     }
-    queries::signal::set_missing(&state.db_pool, true).await?;
+    missing(state, signal, account).await?;
     Ok(None)
+}
+
+/// Note that signal-cli has the account, and tell the person if they were told
+/// that it doesn't.
+async fn found(
+    state: &AppState,
+    signal: &Signal,
+    account: Account,
+) -> Result<()> {
+    if account.missing_since.is_none() {
+        return Ok(());
+    }
+    if account.lost_at.is_some() {
+        notices::send(state, signal, FOUND).await?;
+    }
+    queries::signal::set_missing(&state.db_pool, false).await?;
+    queries::signal::set_lost(&state.db_pool, false).await?;
+    Ok(())
+}
+
+/// Note that signal-cli lacks the account, and tell the person once it has for
+/// a while.
+async fn missing(
+    state: &AppState,
+    signal: &Signal,
+    account: Account,
+) -> Result<()> {
+    queries::signal::set_missing(&state.db_pool, true).await?;
+    let is_gone = account
+        .missing_since
+        .is_some_and(|since| OffsetDateTime::now_utc() - since > LOST_AFTER);
+    if is_gone && account.lost_at.is_none() {
+        notices::send(state, signal, LOST).await?;
+        queries::signal::set_lost(&state.db_pool, true).await?;
+        log::error!("signal-cli can't use the Signal account");
+    }
+    Ok(())
 }
 
 async fn apply(
@@ -180,6 +257,23 @@ async fn apply(
 ) -> Result<()> {
     match event {
         Event::RosterChanged => sync(state, signal, aci).await,
+        // Checked with the next sync
+        Event::Untrusted => Ok(()),
+        Event::Unaddressed => notices::send_some(state, signal, SKIPPED).await,
+        Event::Undecryptable(sender) => {
+            let name = match sender {
+                Some(sender) => {
+                    messages::name(state, signal, aci, sender).await?
+                }
+                None => "someone".into(),
+            };
+            let notice = format!(
+                "Something from {} couldn't be decrypted here. Open Signal on \
+                 your phone to see it.",
+                markdown::escape_name(&name)
+            );
+            notices::send_some(state, signal, &notice).await
+        }
         Event::Message(message) => {
             messages::receive(state, signal, aci, message).await
         }

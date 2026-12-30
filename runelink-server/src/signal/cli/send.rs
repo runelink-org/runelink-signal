@@ -126,7 +126,7 @@ impl SendResponse {
 /// Why someone who has no account anymore didn't get something.
 const UNREGISTERED: &str = "UNREGISTERED_FAILURE";
 const UNTRUSTED_REASON: &str =
-    "their safety number changed, so it may not be them anymore";
+    "their safety number changed, which you have to confirm first";
 const RATE_LIMIT_REASON: &str =
     "Signal limits how much can be sent, so try again later";
 

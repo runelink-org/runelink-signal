@@ -1,7 +1,7 @@
 //! The contacts and groups that signal-cli lists.
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Client, LOCAL_TIMEOUT, Result};
 use crate::signal::Aci;
@@ -142,6 +142,39 @@ impl Client {
             .into_iter()
             .filter_map(JsonContact::into_contact)
             .collect())
+    }
+
+    /// Everyone whose key changed and isn't trusted yet, with the new one.
+    pub async fn untrusted(&self, aci: Aci) -> Result<Vec<(Aci, String)>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Identity {
+            uuid: Option<Aci>,
+            fingerprint: String,
+            trust_level: String,
+        }
+        let params = json!({ "account": aci });
+        let identities = self
+            .call::<Vec<Identity>>("listIdentities", params, LOCAL_TIMEOUT)
+            .await?;
+        Ok(identities
+            .into_iter()
+            .filter(|identity| identity.trust_level == "UNTRUSTED")
+            .filter_map(|identity| Some((identity.uuid?, identity.fingerprint)))
+            .filter(|(contact, _)| *contact != aci)
+            .collect())
+    }
+
+    /// Trust the key that someone has now.
+    pub async fn trust(&self, aci: Aci, contact: Aci) -> Result<()> {
+        let params = json!({
+            "account": aci,
+            "recipient": contact,
+            "trustAllKnownKeys": true,
+        });
+        self.call::<Value>("trust", params, LOCAL_TIMEOUT)
+            .await
+            .map(|_| ())
     }
 
     pub async fn groups(&self, aci: Aci) -> Result<Vec<Group>> {

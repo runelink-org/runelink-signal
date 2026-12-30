@@ -61,6 +61,7 @@ async fn link_with(
     config: &SignalConfig,
 ) -> LinkResult<()> {
     let stored = queries::signal::find_account(pool).await?;
+    let stored = stored.map(|account| account.aci);
     let accounts = client.accounts().await?;
     let aci = match (stored, accounts.as_slice()) {
         (Some(stored), accounts) if accounts.contains(&stored) => {

@@ -12,11 +12,24 @@ use uuid::Uuid;
 
 use crate::{db::DbPool, error::ApiResult};
 
-/// The Signal account this host serves, once it was linked to one.
-pub async fn find_account(pool: &DbPool) -> ApiResult<Option<Uuid>> {
-    Ok(sqlx::query_scalar!("SELECT aci FROM signal_account")
-        .fetch_optional(pool)
-        .await?)
+/// The Signal account this host serves.
+#[derive(Clone, Copy, Debug)]
+pub struct Account {
+    pub aci: Uuid,
+    /// Since when signal-cli lacks it, if it does.
+    pub missing_since: Option<OffsetDateTime>,
+    /// Set once the person was told that.
+    pub lost_at: Option<OffsetDateTime>,
+}
+
+/// Nothing until this host is first linked.
+pub async fn find_account(pool: &DbPool) -> ApiResult<Option<Account>> {
+    Ok(sqlx::query_as!(
+        Account,
+        "SELECT aci, missing_since, lost_at FROM signal_account"
+    )
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Store which account this host serves, and whose it is.
@@ -79,6 +92,116 @@ pub async fn set_missing(pool: &DbPool, missing: bool) -> ApiResult<()> {
     )
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+pub async fn set_lost(pool: &DbPool, lost: bool) -> ApiResult<()> {
+    sqlx::query!(
+        "UPDATE signal_account SET lost_at = CASE WHEN $1 THEN now() END",
+        lost,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The DM channel for notices, chosen now if there is none. It may not exist
+/// yet.
+pub async fn upsert_notices_dm_channel(
+    pool: &DbPool,
+) -> ApiResult<DmChannelId> {
+    Ok(sqlx::query_scalar!(
+        r#"
+        UPDATE signal_account
+        SET notices_dm_channel_id = coalesce(notices_dm_channel_id, $1)
+        RETURNING notices_dm_channel_id AS "id!: DmChannelId"
+        "#,
+        DmChannelId::new().as_uuid(),
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Someone's new key that the person was told about, and wants to trust.
+pub struct ConfirmedKey {
+    pub aci: Uuid,
+    pub fingerprint: String,
+    /// The notice that told them.
+    pub message_id: MessageId,
+    pub text_channel_id: TextChannelId,
+}
+
+/// The new key of someone that the person was told about last.
+pub async fn find_new_key(
+    pool: &DbPool,
+    aci: Uuid,
+) -> ApiResult<Option<String>> {
+    Ok(sqlx::query_scalar!(
+        "SELECT fingerprint FROM signal_new_keys WHERE aci = $1",
+        aci,
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn upsert_new_key(
+    pool: &DbPool,
+    aci: Uuid,
+    fingerprint: &str,
+    message_id: MessageId,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO signal_new_keys (aci, fingerprint, message_id)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (aci) DO UPDATE
+        SET fingerprint = $2, message_id = $3, is_confirmed = FALSE
+        "#,
+        aci,
+        fingerprint,
+        message_id.as_uuid(),
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Returns whether the message is the latest notice about someone's key.
+pub async fn confirm_new_key(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+) -> ApiResult<bool> {
+    let result = sqlx::query!(
+        "UPDATE signal_new_keys SET is_confirmed = TRUE WHERE message_id = $1",
+        message_id.as_uuid(),
+    )
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn next_confirmed_key(
+    pool: &DbPool,
+) -> ApiResult<Option<ConfirmedKey>> {
+    Ok(sqlx::query_as!(
+        ConfirmedKey,
+        r#"
+        SELECT aci, fingerprint, messages.id AS "message_id: MessageId",
+            text_channel_id AS "text_channel_id: TextChannelId"
+        FROM signal_new_keys
+        JOIN messages ON messages.id = message_id
+        WHERE is_confirmed
+        LIMIT 1
+        "#
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn delete_new_key(pool: &DbPool, aci: Uuid) -> ApiResult<()> {
+    sqlx::query!("DELETE FROM signal_new_keys WHERE aci = $1", aci)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -363,7 +486,14 @@ pub async fn find_conversation(
     Ok(sqlx::query_as!(
         Conversation,
         r#"
-        SELECT refusal, is_stopped FROM signal_conversations
+        SELECT is_stopped, CASE
+            WHEN EXISTS (
+                SELECT FROM signal_account WHERE lost_at IS NOT NULL
+            )
+            THEN 'This host can''t use your Signal account right now'
+            ELSE refusal
+        END AS refusal
+        FROM signal_conversations
         WHERE dm_channel_id = $1
         "#,
         dm_channel_id.as_uuid(),

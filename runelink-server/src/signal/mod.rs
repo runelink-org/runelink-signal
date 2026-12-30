@@ -9,11 +9,12 @@
 //! - [`receive`] applies what happens in Signal, in order, for which
 //!   [`messages`] has the messages.
 //! - [`outbox`] sends what the person does here.
-//! - [`notices`] is what this host itself tells the person.
+//! - [`notices`] is what this host itself tells the person, and [`safety`]
+//!   asks them about safety numbers that changed.
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -23,7 +24,11 @@ use futures_util::future::join_all;
 use runelink_types::UserRef;
 #[cfg(unix)]
 use tokio::signal::unix;
-use tokio::{sync::Notify, task::JoinHandle, time};
+use tokio::{
+    sync::Notify,
+    task::JoinHandle,
+    time::{self, Instant},
+};
 use uuid::Uuid;
 
 use crate::{db::DbPool, error::ApiError, queries, state::AppState};
@@ -36,6 +41,7 @@ mod messages;
 mod notices;
 mod outbox;
 mod receive;
+mod safety;
 
 pub use link::link;
 pub use messages::Import;
@@ -66,6 +72,8 @@ pub struct Signal {
     pub outbox: Notify,
     /// Told when a new message will disappear.
     expirations: Notify,
+    /// When the person was told things that others can cause.
+    told: Mutex<Vec<Instant>>,
 }
 
 impl Signal {
@@ -75,6 +83,7 @@ impl Signal {
             connected: AtomicBool::new(false),
             outbox: Notify::new(),
             expirations: Notify::new(),
+            told: Mutex::default(),
             config,
         })
     }

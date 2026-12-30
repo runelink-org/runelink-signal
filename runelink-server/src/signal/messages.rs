@@ -385,6 +385,16 @@ async fn content(
     Ok((reply_to, shorten(body, MAX_BODY_CHARS, CUT_OFF)))
 }
 
+pub(super) async fn name(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    person: Aci,
+) -> Result<String> {
+    let mut names = names(state, signal, aci, vec![person]).await?;
+    Ok(names.remove(&person).unwrap_or_else(|| "someone".into()))
+}
+
 async fn names(
     state: &AppState,
     signal: &Signal,

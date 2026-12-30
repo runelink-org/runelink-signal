@@ -6,10 +6,7 @@
 //! wasn't sent, since a message that arrives twice can't be explained to
 //! others, while the person can be told about one that may be missing.
 
-use runelink_types::{
-    dm_channel::DmChannelId,
-    message::{Message, NewMessage},
-};
+use runelink_types::{dm_channel::DmChannelId, message::Message};
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use tokio::time::{sleep, timeout};
@@ -17,10 +14,9 @@ use tokio::time::{sleep, timeout};
 use super::{
     Aci, RETRY_DELAY, Result, Signal,
     cli::{NewText, Outcome, Version},
-    notices,
+    notices, safety,
 };
 use crate::{
-    auth::Authorization,
     error::{ApiError, ApiResult},
     queries::{
         self,
@@ -64,6 +60,22 @@ pub async fn record(
         return refuse(
             "Files can't be sent to Signal from here, so send them from your \
              phone",
+        );
+    }
+    if kind == OutboxKind::Send && replies_to_notice(message) {
+        // Only for this host, so Signal never gets it
+        let is_confirmation = message.content.body().is_some_and(|body| {
+            body.trim().eq_ignore_ascii_case(safety::CONFIRMATION)
+        });
+        if let Some(notice) = message.reply_to
+            && is_confirmation
+            && queries::signal::confirm_new_key(&mut *conn, notice).await?
+        {
+            return Ok(());
+        }
+        return refuse(
+            "Nobody gets replies to these. Only reply \"trust\" to the latest \
+             message about a safety number that changed.",
         );
     }
     if kind == OutboxKind::Send {
@@ -124,6 +136,14 @@ pub async fn record(
     queries::signal::insert_outbox(conn, message.id, kind, body).await
 }
 
+fn replies_to_notice(message: &Message) -> bool {
+    message
+        .reply_preview
+        .as_ref()
+        .and_then(|replied| replied.author.as_ref())
+        .is_some_and(|author| notices::is_author(author, &message.host))
+}
+
 /// Sends what is in the outbox, for as long as the host runs.
 pub(super) async fn run(state: &AppState, signal: &Signal) {
     loop {
@@ -145,9 +165,15 @@ pub(super) async fn run(state: &AppState, signal: &Signal) {
 /// Returns whether there was anything to send.
 async fn send_next(state: &AppState, signal: &Signal) -> Result<bool> {
     let pool = &state.db_pool;
-    let Some(aci) = queries::signal::find_account(pool).await? else {
+    let Some(account) = queries::signal::find_account(pool).await? else {
         return Ok(false);
     };
+    // Before what is to be sent then
+    if signal.is_connected()
+        && safety::trust_next(state, signal, account.aci).await?
+    {
+        return Ok(true);
+    }
     let Some(item) = queries::signal::next_in_outbox(pool).await? else {
         return Ok(false);
     };
@@ -180,8 +206,18 @@ async fn send_next(state: &AppState, signal: &Signal) -> Result<bool> {
     if !queries::signal::set_sending(pool, item.id, true).await? {
         return Ok(true);
     }
-    match send(state, signal, aci, &item).await {
-        Ok(outcome) => finish(state, signal, &item, outcome).await?,
+    match send(state, signal, account.aci, &item).await {
+        Ok(outcome) => {
+            let is_clean = matches!(outcome, Outcome::Sent { missed: 0, .. });
+            finish(state, signal, &item, outcome).await?;
+            // If that is why, or else checked again later
+            if !is_clean
+                && let Err(error) =
+                    safety::check(state, signal, account.aci).await
+            {
+                log::warn!("Couldn't check safety numbers: {error}");
+            }
+        }
         // Nothing was sent, as only getting there failed
         Err(error) => {
             queries::signal::set_sending(pool, item.id, false).await?;
@@ -276,25 +312,15 @@ async fn finish(
         )),
     };
     if let Some(body) = notice {
-        let notice = NewMessage {
-            author: notices::user_ref(state),
+        // With a key, so that one that was interrupted here isn't repeated
+        notices::post(
+            state,
+            item.text_channel_id,
             body,
-            reply_to: Some(item.message_id),
-            metadata: None,
-            attachments: Vec::new(),
-            // So that one that was interrupted here isn't repeated
-            idempotency_key: Some(item.id),
-            profile_id: None,
-            displayed_created_at: None,
-        };
-        let created = state
-            .actors
-            .create_message(item.text_channel_id, notice, Authorization::host())
-            .await;
-        match created {
-            Ok(_) | Err(ApiError::DuplicateMessage(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
+            Some(item.message_id),
+            Some(item.id),
+        )
+        .await?;
     }
     let mut tx = state.db_pool.begin().await.map_err(ApiError::from)?;
     match (item.kind, outcome) {

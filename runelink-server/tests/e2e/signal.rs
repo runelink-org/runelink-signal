@@ -722,3 +722,49 @@ async fn failures_to_send_to_signal_are_told() {
         .wait_for_message(&climbing, "This message didn't reach 1 of 3 people.")
         .await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn the_person_is_told_when_signal_needs_attention() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    signal
+        .act(json!({ "action": "garble", "from": "ben" }))
+        .await;
+    let notices = setup.chat("Signal").await;
+    let wait_for_notice = async |text: &str| {
+        wait_for(text, async || {
+            let texts = setup.texts(&notices).await;
+            texts
+                .iter()
+                .any(|notice| notice.contains(text))
+                .then_some(())
+        })
+        .await;
+    };
+    wait_for_notice("Something from Ben Sample couldn't be decrypted").await;
+    // Those who hide who they are until it is decrypted
+    let event = json!({
+        "envelope": { "sourceUuid": null, "timestamp": 1 },
+        "exception": { "type": "ProtocolInvalidMessageException" },
+    });
+    signal
+        .act(json!({ "action": "raw", "event": event.to_string() }))
+        .await;
+    wait_for_notice("Something from someone couldn't be decrypted").await;
+
+    signal.act(json!({ "action": "unlink" })).await;
+    // Only sure after a while
+    time::sleep(Duration::from_secs(60)).await;
+    wait_for_notice("This host can't use your Signal account").await;
+    let climbing = setup.chat("Climbing").await;
+    wait_for("the refusal", async || {
+        setup.is_refused(&climbing).await.then_some(())
+    })
+    .await;
+
+    setup.link().await;
+    wait_for_notice("This host can use your Signal account again").await;
+    setup.send(&climbing, "Back again").await;
+    signal.wait_for_message("Back again").await;
+}
