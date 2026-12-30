@@ -90,6 +90,11 @@ pub(super) async fn send(
     session: Option<&Session>,
     request: FederationWsRequest,
 ) -> ApiResult<FederationWsReply> {
+    if !state.config.allows_peer(host) {
+        return Err(ApiError::BadRequest(format!(
+            "This host isn't allowed to connect to {host}"
+        )));
+    }
     let delegated_user = match session {
         Some(session) => {
             let user_ref = session.user_ref.clone().ok_or_else(|| {

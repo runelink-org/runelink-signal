@@ -148,6 +148,14 @@ Optionally, `max_group_dm_members` (1024 by default) limits the members of group
 
 Uploaded files are stored in `asset_dir`, which is `~/.local/share/runelink/assets/<public_port>` by default, so back it up along with the database. `max_asset_bytes` (100 MiB by default) limits the size of each file, and `max_daily_upload_bytes` (1 GiB by default) how much each user can upload per day, which starts at midnight UTC. Host admins can set other limits for a user with `rune user limits`, and limit how much the files of a channel can take up in total with `rune channel limits`. Uploads that would leave less than `min_free_disk_bytes` (2 GiB by default) free on the disk are refused.
 
+Anyone can sign up on a host, and users of any other host can use it. To limit it to some users, list them in `allowed_users`, such as `["alice@example.com"]`. Nobody else can sign up, log in, look up its users, or be added to its DM channels, and it only connects to the home hosts of the listed users.
+
+- The list has names rather than accounts. Whoever signs up with a listed name on the host first gets access, and so does whoever takes over a listed name on another host, so the listed users' home hosts are trusted.
+- Anyone can still list the host's discoverable servers.
+- Everyone on a listed user's home host can still look up the listed users, and add them to DM channels on their own host.
+- Users of other hosts who already are in its servers and DM channels stay in them. They can't use them, but still receive messages if a listed user has the same home host. Remove them from servers and groups first. One-to-one DM channels with them can't be ended, so don't write in those.
+- Users of the host who aren't listed keep their accounts. They can't log in, and what they are still logged in with only tells them their own account.
+
 Apps connect to the host at `public_url`, which defaults to its public host and port. Many apps only connect to the default HTTPS port, so set it to a URL such as `https://example.com` if the host is on another one, and have your reverse proxy send that to the host too (see [`deploy/Caddyfile.example`](deploy/Caddyfile.example)). `login_page` is the page of a web client where users log in to connect an app, by default the one at `app.runelink.chat`.
 
 If you are running behind a TLS reverse proxy, keep the public host/port in
