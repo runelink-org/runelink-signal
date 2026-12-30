@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT user_name, user_host AS \"user_host: Host\" FROM signal_account",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signal_account",
+            "name": "user_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "user_host: Host",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signal_account",
+            "name": "user_host"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b1fd5a52351ef7f51dc5ba098675415f1d5321af9db4755c9d25fc0a7183a60f"
+}

@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::serve::{Listener, ListenerExt};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use sqlx::migrate::Migrator;
 use tokio::{net::TcpListener, sync::RwLock, task::JoinSet};
 
@@ -46,11 +46,20 @@ static MIGRATOR: Migrator = sqlx::migrate!();
 
 #[derive(Parser)]
 #[command(version)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Link this host to a Signal account, by scanning a code with the phone
+    LinkSignal,
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Cli::parse();
+    let cli = Cli::parse();
 
     // Initialize logger - reads RUST_LOG environment variable
     // Examples: RUST_LOG=info, RUST_LOG=debug, RUST_LOG=runelink_server=debug
@@ -64,6 +73,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("config.toml"));
     let host_configs = HostConfig::from_toml_file(&config_path)?;
+
+    if let Some(Command::LinkSignal) = cli.command {
+        let mut hosts = host_configs
+            .iter()
+            .filter_map(|host| Some((host, host.signal.as_ref()?)));
+        let (Some((host, signal)), None) = (hosts.next(), hosts.next()) else {
+            return Err(
+                "The config must have exactly one host with a `signal` table"
+                    .into(),
+            );
+        };
+        let db_pool = db::get_pool(host).await?;
+        MIGRATOR.run(&db_pool).await?;
+        signal::check_user(&db_pool, signal).await?;
+        return signal::link(&db_pool, signal, host.secure).await;
+    }
 
     if host_configs.len() > 1 {
         log::info!(
@@ -138,6 +163,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         MIGRATOR.run(db_pool.as_ref()).await?;
         log::info!("Migrations are up to date for {}.", config.public_host());
+        if let Some(signal) = &config.signal {
+            signal::check_user(&db_pool, signal).await?;
+        }
 
         tokio::spawn(auth_service::run_expiry(app_state.clone()));
         tokio::spawn(ops::federation::run_cache_checks(app_state.clone()));

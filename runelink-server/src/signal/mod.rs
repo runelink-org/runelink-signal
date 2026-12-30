@@ -4,6 +4,7 @@
 //! something else could take its place. The rest works with this host's own
 //! types and stores everything in its database:
 //!
+//! - [`link`](mod@link) links the account.
 //! - [`receive`] applies what happens in Signal, in order.
 
 use std::{sync::Arc, time::Duration};
@@ -15,10 +16,13 @@ use tokio::signal::unix;
 use tokio::{task::JoinHandle, time};
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{db::DbPool, error::ApiError, queries, state::AppState};
 
 pub mod cli;
+mod link;
 mod receive;
+
+pub use link::link;
 
 /// How long to wait before trying again after something failed.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -62,6 +66,24 @@ enum Error {
 }
 
 type Result<T> = std::result::Result<T, Error>;
+
+/// Check that the config still names the person whose account this host was
+/// linked to, as someone else would otherwise get into their conversations.
+pub async fn check_user(
+    pool: &DbPool,
+    config: &SignalConfig,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    match queries::signal::find_user(pool).await? {
+        Some(user) if user != config.user => Err(format!(
+            "This host was linked to the Signal account of {user}, so \
+             signal.user can't be {} now. For someone else, start over with a \
+             new database and data_dir.",
+            config.user
+        )
+        .into()),
+        _ => Ok(()),
+    }
+}
 
 /// Runs signal-cli and keeps this host in step with it, for as long as the
 /// host runs.

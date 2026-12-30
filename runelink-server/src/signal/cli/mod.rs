@@ -16,7 +16,7 @@ use tokio::{
 };
 
 pub use events::{Event, Events, count_missed};
-pub use process::run as run_process;
+pub use process::{Process, run as run_process};
 
 use super::Aci;
 
@@ -25,6 +25,9 @@ mod process;
 
 /// How long commands that only read signal-cli's own data may take.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// signal-cli gives up on a code sooner than this.
+const LINK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// signal-cli's code for wrong parameters, which include unknown accounts.
 const INVALID_PARAMS: i64 = -32602;
@@ -193,6 +196,45 @@ impl Client {
             .call::<Version>("version", json!({}), LOCAL_TIMEOUT)
             .await?;
         Ok(version.version)
+    }
+
+    /// A code to link a device with, for the phone to scan.
+    pub async fn start_link(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Started {
+            device_link_uri: String,
+        }
+        let started = self
+            .call::<Started>("startLink", json!({}), LINK_TIMEOUT)
+            .await?;
+        Ok(started.device_link_uri)
+    }
+
+    /// Wait until the phone scanned the code, which gives its account. Returns
+    /// none if that took too long, after which it needs a new code.
+    pub async fn finish_link(
+        &self,
+        uri: &str,
+        device_name: &str,
+    ) -> Result<Option<Aci>> {
+        let params = json!({ "deviceLinkUri": uri, "deviceName": device_name });
+        #[derive(Deserialize)]
+        struct Linked {
+            aci: Aci,
+        }
+        match self
+            .call::<Linked>("finishLink", params, LINK_TIMEOUT)
+            .await
+        {
+            Ok(linked) => Ok(Some(linked.aci)),
+            Err(Error::Refused(error))
+                if error.message.starts_with("Link request timed out") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The accounts that signal-cli is linked to.
