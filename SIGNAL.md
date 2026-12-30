@@ -9,7 +9,7 @@ This lets a RuneLink host show one person's Signal chats, linked to their accoun
 **Signal's encryption ends at this host.** Once you link your account:
 
 - This host stores your messages from then on, including what others send you.
-- **Your home host can read them too, and write as you**, even if you run this host yourself, because everything you see and do in a client passes through your home host. If your account is on `runelink.chat`, whoever runs `runelink.chat` can read your Signal messages and send messages to anyone you know in Signal.
+- **Your home host can read them too, and write as you**, even if you run this host yourself, because everything you see and do in a client passes through your home host. If your account is on `runelink.chat`, whoever runs `runelink.chat` can read your Signal messages, send messages to anyone you know in Signal, and change your groups.
 - The people you write with don't notice any of this. They only see their messages as delivered once this host has them, also while your phone is off.
 - Whoever gets into the `data_dir`, or your RuneLink account, can read new messages and send as you.
 - Signal doesn't support other apps and can lock you out for using one.
@@ -27,7 +27,7 @@ Agents and apps that are connected to your RuneLink account can read and send to
 - **Disappearing messages** are deleted here when their time is over, counted from when they arrive or are sent here. A short one can be gone before you see it, but your phone still has it.
 - **Reading** a message on your phone marks it as read here, but not the other way around. **Typing** shows both ways.
 - **Starting a chat** with a contact only works on this host, such as with `rune dm create --user <CONTACT> --target-host <THIS HOST>`. Clients that create DM channels on your home host, such as the web client, get an error, since other hosts can't reach your contacts.
-- **Groups** follow Signal: who is in them, who is an admin, and their titles. Change them on your phone.
+- **Groups** follow Signal: who is in them, who is an admin, and their titles. What you change here is changed in Signal first, if you may. Leaving a group here also deletes it here, while leaving it on your phone keeps what you have. New groups have to be created on this host, such as with `rune dm create --group --title Trip --user <CONTACT> --target-host <THIS HOST>`.
 
 ### When something isn't sent
 
@@ -84,7 +84,8 @@ To try it without an account, run `make signal-demo`, which [simulates Signal](r
 5. Send text, replies, edits, deletions, and disappearing messages both ways, and check each on the phone.
 6. Stop the host, send something from the phone, and start the host again.
 7. Have the contact install Signal again. Sending should then wait for `trust`.
-8. To finish, remove the linked device on the phone, and then delete the `data_dir` and the database.
+8. Optionally, change a group last: create one here, rename it, add and remove someone, make them an admin and no admin again, and leave it. Compare each step with the phone.
+9. To finish, remove the linked device on the phone, and then delete the `data_dir` and the database.
 
 Only this can show a few things, so look out for them:
 
@@ -93,6 +94,7 @@ Only this can show a few things, so look out for them:
 - What signal-cli says when a phone number has a new owner.
 - Whether messages that can't be decrypted arrive without a sender.
 - Whether the first messages after linking arrive, and whether anything is downloaded after starting offline.
+- What Signal does when a group's only admin stops being one.
 - How soon new names and blocked contacts show here. It should take ten minutes at most.
 
 Everything else about signal-cli that this relies on is [listed with the simulator](runelink-signal-simulator/README.md#what-it-assumes-about-signal-cli). To compare what it sends, read its events with `curl -N http://127.0.0.1:7583/api/v1/events` while the host runs, and delete what you saved afterward. Stop `curl` before you stop the host, since signal-cli also receives messages for `curl` alone, which are then lost here.

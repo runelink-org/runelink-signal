@@ -17,6 +17,7 @@ use tokio::{
 
 pub use envelope::{Event, Message, Text};
 pub use events::{Events, count_missed};
+pub use groups::GroupUpdate;
 pub use process::{Process, run as run_process};
 pub use roster::{Contact, Group};
 pub use send::{NewText, Outcome, Version};
@@ -25,6 +26,7 @@ use super::Aci;
 
 mod envelope;
 mod events;
+mod groups;
 mod process;
 mod roster;
 mod send;

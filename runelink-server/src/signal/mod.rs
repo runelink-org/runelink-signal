@@ -6,7 +6,7 @@
 //!
 //! - [`conversations`] mirrors the person's contacts and groups.
 //! - [`link`](mod@link) links the account.
-//! - [`changes`] starts chats with contacts.
+//! - [`changes`] starts chats and changes groups in Signal.
 //! - [`receive`] applies what happens in Signal, in order, for which
 //!   [`messages`] has the messages, and [`reading`] what was read on the phone.
 //! - [`outbox`] sends what the person does here.
@@ -66,7 +66,7 @@ pub struct Signal {
     cli: cli::Client,
     /// Whether signal-cli has the account, and what happens in Signal arrives.
     connected: AtomicBool,
-    /// Held while a chat is created, which must not happen twice at once.
+    /// Held while chats are created, which must not happen twice at once.
     creating: tokio::sync::Mutex<()>,
     /// Told when a new message will disappear.
     expirations: Notify,

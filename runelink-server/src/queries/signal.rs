@@ -495,6 +495,20 @@ pub async fn locate(pool: &DbPool, target: Target) -> ApiResult<Vec<Located>> {
         .collect())
 }
 
+/// Forget a chat, once nobody is in its DM channel anymore.
+pub async fn delete_conversation(
+    pool: &DbPool,
+    dm_channel_id: DmChannelId,
+) -> ApiResult<()> {
+    sqlx::query!(
+        "DELETE FROM signal_conversations WHERE dm_channel_id = $1",
+        dm_channel_id.as_uuid(),
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What Signal says about sending in a DM channel's chat.
 pub struct Conversation {
     /// Why nothing can be sent there.

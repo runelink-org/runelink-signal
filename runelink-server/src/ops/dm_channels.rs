@@ -438,7 +438,15 @@ pub async fn update(
 ) -> ApiResult<DmChannel> {
     match state.config.locality(&dm_channel_ref.host) {
         Locality::Local => {
-            check_not_signal(state)?;
+            if let Some(signal) = &state.signal {
+                let group = get_by_id(state, session, dm_channel_ref).await?;
+                check_group(&group)?;
+                if let Some(title) = &update.title {
+                    let title = title.as_deref().unwrap_or_default();
+                    changes::rename(state, signal, &group, title).await?;
+                }
+                return get_by_id(state, session, dm_channel_ref).await;
+            }
             state
                 .actors
                 .update_dm_channel(
@@ -526,7 +534,6 @@ pub async fn create_membership(
             FederationWsReply::DmMembershipsCreate(membership) => membership
         );
     }
-    check_not_signal(state)?;
     let dm_channel = queries::dm_channels::get_by_id(
         &*state.db_pool,
         &dm_channel_ref.host,
@@ -534,6 +541,11 @@ pub async fn create_membership(
     )
     .await?;
     check_group(&dm_channel)?;
+    if let Some(signal) = &state.signal {
+        let role = new_membership.role;
+        changes::add_member(state, signal, &dm_channel, user_ref, role).await?;
+        return get_full_membership(state, dm_channel, user_ref).await;
+    }
     // First, since it forgets an earlier account with the name
     let user = users::get_by_ref(state, user_ref.clone()).await?;
     // The actor checks this again. Checking first keeps the user's home host
@@ -601,6 +613,28 @@ pub async fn create_membership(
     }
 }
 
+/// A membership of a local DM channel as it is now.
+async fn get_full_membership(
+    state: &AppState,
+    dm_channel: DmChannel,
+    user_ref: &UserRef,
+) -> ApiResult<FullDmChannelMembership> {
+    let member = queries::dm_channels::get_member(
+        &*state.db_pool,
+        dm_channel.id,
+        user_ref,
+    )
+    .await?;
+    Ok(FullDmChannelMembership {
+        dm_channel,
+        user: member.user,
+        role: member.role,
+        joined_at: member.joined_at,
+        updated_at: member.updated_at,
+        synced_at: None,
+    })
+}
+
 /// Change the role of a group DM channel's member.
 pub async fn update_membership(
     state: &AppState,
@@ -623,7 +657,6 @@ pub async fn update_membership(
             FederationWsReply::DmMembershipsUpdate(membership) => membership
         );
     }
-    check_not_signal(state)?;
     let dm_channel = queries::dm_channels::get_by_id(
         &*state.db_pool,
         &dm_channel_ref.host,
@@ -631,6 +664,11 @@ pub async fn update_membership(
     )
     .await?;
     check_group(&dm_channel)?;
+    if let Some(signal) = &state.signal {
+        let role = membership_update.role;
+        changes::set_role(state, signal, &dm_channel, &user_ref, role).await?;
+        return get_full_membership(state, dm_channel, &user_ref).await;
+    }
     state
         .actors
         .update_dm_membership(
@@ -692,7 +730,6 @@ pub async fn delete_membership(
             FederationWsReply::DmMembershipsDelete => ()
         );
     }
-    check_not_signal(state)?;
     let dm_channel = queries::dm_channels::get_by_id(
         &*state.db_pool,
         &dm_channel_ref.host,
@@ -700,6 +737,10 @@ pub async fn delete_membership(
     )
     .await?;
     check_group(&dm_channel)?;
+    if let Some(signal) = &state.signal {
+        return changes::remove_member(state, signal, &dm_channel, user_ref)
+            .await;
+    }
     state
         .actors
         .delete_dm_membership(
@@ -745,13 +786,11 @@ fn check_one_to_one_membership(
     Ok(())
 }
 
-/// Chats on a host for a Signal account follow what happens in Signal, and
-/// nobody else can reach their contacts.
+/// Contacts are only in chats on their own host, as no other can reach them.
 fn check_not_signal(state: &AppState) -> ApiResult<()> {
     if state.config.signal.is_some() {
         return Err(ApiError::BadRequest(format!(
-            "Signal contacts can only be in chats on {}, which are only \
-             changed in Signal",
+            "Signal contacts can only be in chats on {}",
             state.config.public_host()
         )));
     }

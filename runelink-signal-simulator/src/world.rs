@@ -187,6 +187,8 @@ pub enum Fault {
     Offline,
     /// signal-cli can reach Signal again
     Online,
+    /// signal-cli can't load what groups are like from now on
+    HideGroups,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -322,6 +324,7 @@ pub struct World {
     /// What signal-cli keeps until it trusts the key of who sent it.
     pub untrusted: Vec<Value>,
     pub is_offline: bool,
+    pub hides_groups: bool,
     pub orders: Vec<Order>,
     pub send_faults: VecDeque<Fault>,
     /// Whom the linked device tells that the person is typing.
@@ -807,6 +810,7 @@ impl World {
                 }
                 Fault::Offline => self.is_offline = true,
                 Fault::Online => self.is_offline = false,
+                Fault::HideGroups => self.hides_groups = true,
                 fault => self.send_faults.push_back(fault),
             },
         }

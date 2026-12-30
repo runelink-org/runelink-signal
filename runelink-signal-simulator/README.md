@@ -90,6 +90,9 @@ Everything here comes from the source and the JSON schemas of signal-cli 0.14.11
 
 - [ ] `listContacts` with `allRecipients` has everyone in the person's groups, with the names from the phone in `name` and `nickName`, and those only for Signal in `nickGivenName` and `nickFamilyName`.
 - [ ] `listGroups` leaves the person out of `members` after they left, with `isMember` false. It gives no members if it couldn't load what the group is like.
+- [ ] `updateGroup` without a `groupId` creates a group and returns its `groupId`.
+- [ ] Adding someone who has to accept first makes them a pending member.
+- [ ] `quitGroup` refuses to leave a group without an admin unless `admin` names the next one.
 - [ ] `listIdentities` has one entry for each contact, whose `fingerprint` changes with the safety number.
 
 The simulator leaves out what the adapter doesn't use, such as calls, stories, polls, usernames, profile changes, and message requests. Its people's apps also accept edits and deletions of any age.

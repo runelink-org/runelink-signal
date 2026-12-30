@@ -4,7 +4,11 @@ use std::time::Duration;
 
 use runelink_types::{
     ClientWsRequest, DmChannel, Message, MessageUpdate, NewMessage,
-    TextChannelOwner,
+    TextChannelOwner, UserRef,
+    dm_channel::{
+        DmChannelMembershipUpdate, DmChannelRole, DmChannelUpdate,
+        NewDmChannelMembership,
+    },
 };
 use serde_json::{Value, json};
 use tokio::time;
@@ -664,4 +668,85 @@ async fn signal_waits_for_safety_numbers() {
     signal.wait_for_message("Hi all").await;
     let cara = setup.chat("Cara Mock").await;
     warnings(&cara, 1).await;
+}
+
+/// Real groups only change as the person meant.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_groups_are_not_changed_by_mistake() {
+    use DmChannelRole::{Admin, Member};
+
+    let setup = Setup::new().await;
+    setup.wait_until_connected().await;
+    let club = setup.chat("Book club").await;
+    let climbing = setup.chat("Climbing").await;
+    let eve = setup.contact(&climbing, "Eve Fixture (unsaved)").await;
+    let dan = setup.contact(&club, "Dan Placeholder").await;
+    let members =
+        async || setup.signal.group("Book club").await["members"].clone();
+    let set_role = async |user_ref: &UserRef, role| {
+        setup
+            .me
+            .request(ClientWsRequest::DmMembershipsUpdate {
+                dm_channel_ref: club.to_ref(),
+                user_ref: user_ref.clone(),
+                membership_update: DmChannelMembershipUpdate { role },
+            })
+            .await
+    };
+    let leave = async |group: &DmChannel| {
+        setup
+            .me
+            .request(ClientWsRequest::DmMembershipsDelete {
+                dm_channel_ref: group.to_ref(),
+                user_ref: setup.me.user_ref.clone(),
+            })
+            .await
+    };
+
+    // Someone who isn't in it doesn't join, whatever a client thinks
+    set_role(&eve, Member).await.unwrap_err();
+    set_role(&eve, Admin).await.unwrap_err();
+    // Nobody but the person chooses the next admin
+    leave(&club).await.unwrap_err();
+    assert_eq!(members().await, json!({ "dan": false, "me": true }));
+
+    // Nor is an admin who is added again no longer one
+    set_role(&dan, Admin).await.unwrap();
+    setup
+        .me
+        .request(ClientWsRequest::DmMembershipsCreate {
+            new_membership: NewDmChannelMembership {
+                dm_channel_ref: club.to_ref(),
+                user_ref: dan,
+                role: Member,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(members().await, json!({ "dan": true, "me": true }));
+
+    // What may have worked isn't called refused
+    setup.signal.fault("network_failure").await;
+    let renamed = setup
+        .me
+        .request(ClientWsRequest::DmChannelsUpdate {
+            dm_channel_ref: club.to_ref(),
+            dm_channel_update: DmChannelUpdate {
+                title: Some(Some("Film club".into())),
+                expected_updated_at: club.updated_at,
+            },
+        })
+        .await
+        .unwrap_err();
+    let error = format!("{renamed:?}");
+    assert!(error.contains("may not have made this change"), "{error}");
+    leave(&club).await.unwrap();
+    assert_eq!(members().await, json!({ "dan": true }));
+
+    // Nor is a group left only here while signal-cli can't tell who is in it
+    setup.signal.fault("hide_groups").await;
+    leave(&climbing).await.unwrap_err();
+    let chats = setup.me.dm_channels().await;
+    assert!(chats.iter().any(|chat| chat.dm_channel.id == climbing.id));
 }

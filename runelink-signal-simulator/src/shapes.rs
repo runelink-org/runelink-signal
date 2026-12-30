@@ -367,7 +367,7 @@ pub fn group(world: &World, group: &Group) -> Value {
         .filter(|(_, is_admin)| **is_admin)
         .map(|(handle, _)| address(handle))
         .collect::<Vec<_>>();
-    json!({
+    let mut listed = json!({
         "id": group.id,
         "name": group.title,
         "description": null,
@@ -388,7 +388,14 @@ pub fn group(world: &World, group: &Group) -> Value {
         },
         "groupInviteLink": null,
         "isTerminated": false,
-    })
+    });
+    if world.hides_groups {
+        let unknown = json!({
+            "name": null, "isMember": false, "members": [], "admins": [],
+        });
+        merge(&mut listed, unknown);
+    }
+    listed
 }
 
 /// signal-cli only keeps the key of someone's current phone.

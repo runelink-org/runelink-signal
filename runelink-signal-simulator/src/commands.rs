@@ -2,15 +2,18 @@
 //! adapter uses are here, and wrong parameters are refused, so that a mistake
 //! doesn't pass unnoticed.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
     shapes,
-    world::{Chat, Fault, ME, Message, Person, Quote, World},
+    world::{Chat, Fault, Group, ME, Message, Person, Quote, World},
 };
 
 const USER_ERROR: i64 = -1;
+const IO_ERROR: i64 = -3;
 const UNTRUSTED_KEY_ERROR: i64 = -4;
 const RATE_LIMIT_ERROR: i64 = -5;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -69,7 +72,10 @@ struct Target {
 impl World {
     /// Run a command for the linked device.
     pub fn run(&mut self, method: &str, params: Value) -> Outcome {
-        let sends = matches!(method, "send" | "remoteDelete");
+        let sends = matches!(
+            method,
+            "send" | "remoteDelete" | "updateGroup" | "quitGroup"
+        );
         let fault = if !sends {
             None
         } else if self.is_offline {
@@ -128,6 +134,8 @@ impl World {
             "remoteDelete" => self.remote_delete(parse(params)?, fault),
             "trust" => self.trust(parse(params)?),
             "sendTyping" => self.send_typing(parse(params)?),
+            "updateGroup" => self.update_group(parse(params)?, fault),
+            "quitGroup" => self.quit_group(parse(params)?, fault),
             _ => Err(Failure::new(METHOD_NOT_FOUND, "Method not implemented")),
         }
     }
@@ -395,6 +403,124 @@ impl World {
         }
         Ok(json!({}))
     }
+
+    fn update_group(
+        &mut self,
+        params: UpdateGroup,
+        fault: Option<Fault>,
+    ) -> CommandResult {
+        let mut handles = BTreeMap::new();
+        for aci in [
+            &params.member,
+            &params.remove_member,
+            &params.admin,
+            &params.remove_admin,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let person = self.person_by_aci(aci).ok_or_else(|| {
+                Failure::user(format!("The user {aci} is not registered."))
+            })?;
+            handles.insert(aci.clone(), person.handle.clone());
+        }
+        let handle = |aci: &String| handles[aci].clone();
+        if fault == Some(Fault::NetworkFailure) {
+            return Err(Failure::new(
+                IO_ERROR,
+                "Failed to send message: timeout (SocketTimeoutException)",
+            ));
+        }
+        let (index, is_new) = match &params.group_id {
+            Some(id) => {
+                let chat = self.chat_of(&Target {
+                    recipient: Vec::new(),
+                    group_id: Some(id.clone()),
+                    note_to_self: false,
+                })?;
+                let Chat::Group(id) = chat else {
+                    unreachable!("a group ID names a group");
+                };
+                let index = self.groups.iter().position(|g| g.id == id);
+                (index.expect("the group was just found"), false)
+            }
+            None => {
+                let title = params.name.as_deref().unwrap_or_default();
+                self.groups.push(Group::new(title, &[(ME, true)]));
+                (self.groups.len() - 1, true)
+            }
+        };
+        let is_admin = self.groups[index].members.get(ME) == Some(&true);
+        let needs_admin = !params.remove_member.is_empty()
+            || !params.admin.is_empty()
+            || !params.remove_admin.is_empty();
+        if needs_admin && !is_admin {
+            return Err(Failure::new(
+                -32603,
+                "Failed to send message: 403 (AuthorizationFailedException)",
+            ));
+        }
+        let group = &mut self.groups[index];
+        if let Some(name) = params.name {
+            group.title = name;
+        }
+        for aci in &params.member {
+            group.members.entry(handle(aci)).or_insert(false);
+        }
+        for aci in &params.remove_member {
+            group.members.remove(&handle(aci));
+        }
+        for (acis, is_admin) in
+            [(&params.admin, true), (&params.remove_admin, false)]
+        {
+            for aci in acis {
+                if let Some(member) = group.members.get_mut(&handle(aci)) {
+                    *member = is_admin;
+                }
+            }
+        }
+        group.revision += 1;
+        let id = group.id.clone();
+        let now = self.now();
+        let (result, _) = self.sent(&Chat::Group(id.clone()), now, None);
+        let mut result = result?;
+        if is_new {
+            result["groupId"] = json!(id);
+        }
+        Ok(result)
+    }
+
+    fn quit_group(
+        &mut self,
+        params: QuitGroup,
+        fault: Option<Fault>,
+    ) -> CommandResult {
+        let chat = self.chat_of(&Target {
+            recipient: Vec::new(),
+            group_id: Some(params.group_id.clone()),
+            note_to_self: false,
+        })?;
+        let index = self
+            .groups
+            .iter()
+            .position(|group| group.id == params.group_id)
+            .expect("the group was just found");
+        let members = &self.groups[index].members;
+        let is_last_admin = members.get(ME) == Some(&true)
+            && members.values().filter(|is_admin| **is_admin).count() == 1
+            && members.len() > 1;
+        if is_last_admin {
+            return Err(Failure::user(
+                "You need to specify a new admin with --admin: User is the \
+                 last admin in group",
+            ));
+        }
+        let now = self.now();
+        let (result, _) = self.sent(&chat, now, fault);
+        self.groups[index].members.remove(ME);
+        self.groups[index].revision += 1;
+        result
+    }
 }
 
 #[derive(Deserialize)]
@@ -432,4 +558,25 @@ struct Typing {
     target: Target,
     #[serde(default)]
     stop: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateGroup {
+    group_id: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    member: Vec<String>,
+    #[serde(default)]
+    remove_member: Vec<String>,
+    #[serde(default)]
+    admin: Vec<String>,
+    #[serde(default)]
+    remove_admin: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuitGroup {
+    group_id: String,
 }

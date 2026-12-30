@@ -132,6 +132,12 @@ const RATE_LIMIT_REASON: &str =
     "Signal limits how much can be sent, so try again later";
 
 impl RpcError {
+    /// Whether signal-cli surely didn't do what it was asked. If it has
+    /// results, it did, and only failed to tell others.
+    pub fn is_refusal(&self) -> bool {
+        self.data.is_none() && REFUSALS.contains(&self.code)
+    }
+
     fn into_outcome(self, chat: &Chat) -> Outcome {
         log::warn!("signal-cli failed to send with code {}", self.code);
         // It has the results if nobody got it

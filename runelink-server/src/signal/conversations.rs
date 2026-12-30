@@ -41,6 +41,7 @@ pub(super) async fn sync(
     if !is_same_person(state, signal).await? {
         return Ok(());
     }
+    let _creating = signal.creating.lock().await;
     let contacts = signal.cli.contacts(aci).await?;
     let groups = signal.cli.groups(aci).await?;
     let known = queries::signal::get_conversations(&state.db_pool).await?;

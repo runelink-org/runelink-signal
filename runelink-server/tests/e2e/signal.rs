@@ -12,7 +12,10 @@ use runelink_client::requests;
 use runelink_types::{
     ClientWsReply, ClientWsRequest, DmChannel, Message, MessageUpdate,
     NewMessage, UserRef,
-    dm_channel::{DmChannelMember, DmChannelRole},
+    dm_channel::{
+        DmChannelMember, DmChannelMembershipUpdate, DmChannelRole,
+        DmChannelUpdate, NewDmChannel, NewDmChannelMembership,
+    },
     presence::ChannelTyping,
 };
 use serde_json::{Value, json};
@@ -96,6 +99,15 @@ impl Signal {
             self.messages(text).await.pop()
         })
         .await
+    }
+
+    async fn group(&self, title: &str) -> Value {
+        let state = self.state().await;
+        let mut groups = state["groups"].as_array().unwrap().iter();
+        groups
+            .find(|group| group["title"] == title)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -182,6 +194,29 @@ impl Setup {
                 }
             }
             None
+        })
+        .await
+    }
+
+    /// Waits until changes reach Signal, which is shortly after its chats show
+    /// up.
+    async fn wait_until_connected(&self) {
+        wait_for("Signal to take changes", async || {
+            let new_dm_channel = NewDmChannel::Group {
+                title: None,
+                user_refs: Vec::new(),
+            };
+            let refused = self
+                .me
+                .request(ClientWsRequest::DmChannelsCreate {
+                    new_dm_channel,
+                    target_host: Some(self.adapter.host.clone()),
+                })
+                .await
+                .unwrap_err();
+            format!("{refused:?}")
+                .contains("need a title")
+                .then_some(())
         })
         .await
     }
@@ -855,4 +890,87 @@ async fn typing_is_passed_on() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn groups_are_changed_in_signal() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    setup.wait_until_connected().await;
+    let climbing = setup.chat("Climbing").await;
+    let cara = setup.contact(&climbing, "Cara Mock").await;
+    let ben = setup.contact(&climbing, "Ben Sample").await;
+
+    let group = request!(
+        setup.me,
+        ClientWsRequest::DmChannelsCreate {
+            new_dm_channel: NewDmChannel::Group {
+                title: Some("Trip".into()),
+                user_refs: vec![cara.clone()],
+            },
+            target_host: Some(setup.adapter.host.clone()),
+        },
+        ClientWsReply::DmChannelsCreate(group) => group
+    );
+    let members = signal.group("Trip").await["members"].clone();
+    assert_eq!(members, json!({ "cara": false, "me": true }));
+
+    request!(
+        setup.me,
+        ClientWsRequest::DmMembershipsCreate {
+            new_membership: NewDmChannelMembership {
+                dm_channel_ref: group.to_ref(),
+                user_ref: ben.clone(),
+                role: DmChannelRole::Member,
+            },
+        },
+        ClientWsReply::DmMembershipsCreate(_) => ()
+    );
+    request!(
+        setup.me,
+        ClientWsRequest::DmMembershipsUpdate {
+            dm_channel_ref: group.to_ref(),
+            user_ref: ben.clone(),
+            membership_update: DmChannelMembershipUpdate {
+                role: DmChannelRole::Admin,
+            },
+        },
+        ClientWsReply::DmMembershipsUpdate(_) => ()
+    );
+    request!(
+        setup.me,
+        ClientWsRequest::DmMembershipsDelete {
+            dm_channel_ref: group.to_ref(),
+            user_ref: cara,
+        },
+        ClientWsReply::DmMembershipsDelete => ()
+    );
+    let renamed = request!(
+        setup.me,
+        ClientWsRequest::DmChannelsUpdate {
+            dm_channel_ref: group.to_ref(),
+            dm_channel_update: DmChannelUpdate {
+                title: Some(Some("Road trip".into())),
+                expected_updated_at: group.updated_at,
+            },
+        },
+        ClientWsReply::DmChannelsUpdate(group) => group
+    );
+    assert_eq!(renamed.title(), Some("Road trip"));
+    let members = signal.group("Road trip").await["members"].clone();
+    assert_eq!(members, json!({ "ben": true, "me": true }));
+
+    request!(
+        setup.me,
+        ClientWsRequest::DmMembershipsDelete {
+            dm_channel_ref: group.to_ref(),
+            user_ref: setup.me.user_ref.clone(),
+        },
+        ClientWsReply::DmMembershipsDelete => ()
+    );
+    let members = signal.group("Road trip").await["members"].clone();
+    assert_eq!(members, json!({ "ben": true }));
+    let dm_channels = setup.me.dm_channels().await;
+    assert!(dm_channels.iter().all(|dm| dm.dm_channel.id != group.id));
 }

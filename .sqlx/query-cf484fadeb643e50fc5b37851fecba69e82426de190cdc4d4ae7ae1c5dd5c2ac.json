@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM signal_conversations WHERE dm_channel_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cf484fadeb643e50fc5b37851fecba69e82426de190cdc4d4ae7ae1c5dd5c2ac"
+}
