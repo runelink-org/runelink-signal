@@ -84,6 +84,7 @@ use crate::{
 };
 
 use channel::{ChannelOp, ChannelOutput, MessageOp};
+pub use dm_channel::MemberChanges;
 use dm_channel::{DmChannelActor, DmChannelOp, DmChannelOutput};
 use server::{ServerActor, ServerOp, ServerOutput};
 pub use user::FirstLogin;
@@ -1176,6 +1177,23 @@ impl Actors {
         }
     }
 
+    /// Give a group DM channel exactly these members and roles, for the host
+    /// itself.
+    pub async fn set_dm_members(
+        &self,
+        dm_channel_id: DmChannelId,
+        members: HashMap<UserRef, DmChannelRole>,
+    ) -> ApiResult<MemberChanges> {
+        let op = DmChannelOp::SetMembers(members);
+        match self
+            .dm_channel_op(dm_channel_id, op, Authorization::host())
+            .await?
+        {
+            DmChannelOutput::MembersSet(changes) => Ok(changes),
+            output => Err(unexpected(output)),
+        }
+    }
+
     /// Remove a member from a DM channel, deleting it once nobody is left.
     pub async fn delete_dm_membership(
         &self,
@@ -1367,7 +1385,8 @@ impl Actors {
 
     /// Start a new owner's actor and create the owner with `op`. The actor
     /// exists before the owner does, so nothing can overtake the creation's
-    /// updates. Nobody else knows the new ID yet.
+    /// updates. An ID that is in use is refused, since its text channels'
+    /// actors would keep the replaced actor's members.
     async fn create_owner<A: OwnerActor>(
         &self,
         id: A::Id,
@@ -1375,12 +1394,13 @@ impl Actors {
         auth: Authorization,
     ) -> ApiResult<A::Output> {
         let owner = A::owner(id);
+        let mut registry = self.registry.lock().await;
+        if registry.owners.contains_key(&owner) {
+            return Err(ApiError::Conflict("This ID is already in use".into()));
+        }
         let entry = self.spawn_owner(owner, SharedState::default());
-        self.registry
-            .lock()
-            .await
-            .owners
-            .insert(owner, entry.clone());
+        registry.owners.insert(owner, entry.clone());
+        drop(registry);
         send(owner_mailbox::<A>(entry)?, op, auth).await
     }
 
@@ -3461,6 +3481,179 @@ mod tests {
         ));
         f.cleanup_user(&other).await;
         f.cleanup_user(&outsider).await;
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a migrated PostgreSQL database"]
+    async fn hosts_set_exactly_who_is_in_a_group_dm_channel() {
+        let mut f = fixture().await;
+        let ben = f.other_user("ben").await;
+        let cat = f.other_user("cat").await;
+        let dan = f.other_user("dan").await;
+        let user = f.user_ref.clone();
+        let (admin, member) = (DmChannelRole::Admin, DmChannelRole::Member);
+        let now = OffsetDateTime::now_utc();
+        let dm_channel = DmChannel {
+            id: DmChannelId::new(),
+            host: user.host.clone(),
+            content: runelink_types::dm_channel::DmChannelContent::Group {
+                title: None,
+            },
+            text_channel_id: TextChannelId::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        f.actors
+            .create_dm_channel(
+                dm_channel.clone(),
+                vec![(user.clone(), admin), (ben.clone(), member)],
+                Vec::new(),
+                Authorization::host(),
+            )
+            .await
+            .unwrap();
+        let (actors, hi) = (f.actors.clone(), f.message("Hi".into()));
+        let post = async |user_ref: &UserRef| {
+            let message = NewMessage {
+                author: user_ref.clone(),
+                ..hi.clone()
+            };
+            let auth = Authorization::for_test_user(
+                user_ref.clone(),
+                Requirement::Poster(user_ref.clone()),
+            );
+            actors
+                .create_message(dm_channel.text_channel_id, message, auth)
+                .await
+        };
+        post(&ben).await.unwrap();
+
+        // Creating it again leaves the first one's actors in charge
+        let again = f
+            .actors
+            .create_dm_channel(
+                dm_channel.clone(),
+                vec![(user.clone(), admin)],
+                Vec::new(),
+                Authorization::host(),
+            )
+            .await;
+        assert!(matches!(again, Err(ApiError::Conflict(_))), "{again:?}");
+        f.received();
+        let set = async |members: &[(&UserRef, DmChannelRole)]| {
+            let members = members
+                .iter()
+                .map(|(user_ref, role)| ((*user_ref).clone(), *role))
+                .collect();
+            f.actors.set_dm_members(dm_channel.id, members).await
+        };
+
+        // Nobody is an admin, or promoted, unless the host says so
+        let members = [(&user, member), (&cat, member)];
+        let changes = set(&members).await.unwrap();
+        assert_eq!(changes.joined, std::slice::from_ref(&cat));
+        assert_eq!(changes.left, std::slice::from_ref(&ben));
+        assert_eq!(set(&members).await.unwrap(), MemberChanges::default());
+        let refused = post(&ben).await;
+        assert!(
+            matches!(refused, Err(ApiError::AuthError(_))),
+            "{refused:?}"
+        );
+
+        // Refused changes leave everyone as they were
+        let remote = f.remote_user("remote", now).into();
+        for refused in [
+            &[][..],
+            &[(&ben, member), (&remote, member)],
+            &[
+                (&user, member),
+                (&ben, member),
+                (&cat, member),
+                (&dan, member),
+            ],
+        ] {
+            let result = set(refused).await;
+            assert!(
+                matches!(result, Err(ApiError::BadRequest(_))),
+                "{result:?}"
+            );
+        }
+        let roles = queries::dm_channels::get_roles(&*f.pool, dm_channel.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let expected =
+            HashMap::from([(user.clone(), member), (cat.clone(), member)]);
+        assert_eq!(roles, expected);
+
+        // Members hear of every change, and only of changes, with who joined
+        // first
+        let changes = f
+            .received()
+            .into_iter()
+            .map(|update| match update {
+                ClientWsUpdate::DmMembershipUpserted(membership) => {
+                    let user_ref = UserRef::from(membership.user);
+                    (user_ref.name, Some(membership.role))
+                }
+                ClientWsUpdate::DmMembershipDeleted { user_ref, .. } => {
+                    (user_ref.name, None)
+                }
+                update => panic!("unexpected update: {update:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changes,
+            [
+                (cat.name.clone(), Some(member)),
+                (user.name.clone(), Some(member)),
+                (ben.name.clone(), None),
+            ]
+        );
+
+        // A group from before the limit was lowered can still change
+        let large = DmChannel {
+            id: DmChannelId::new(),
+            text_channel_id: TextChannelId::new(),
+            ..dm_channel.clone()
+        };
+        let everyone = [&user, &ben, &cat, &dan];
+        let members = everyone.map(|user_ref| (user_ref.clone(), member));
+        let create = f.actors.create_dm_channel(
+            large.clone(),
+            members.to_vec(),
+            Vec::new(),
+            Authorization::host(),
+        );
+        let refused = create.await;
+        assert!(
+            matches!(refused, Err(ApiError::BadRequest(_))),
+            "{refused:?}"
+        );
+        let mut conn = f.pool.acquire().await.unwrap();
+        queries::dm_channels::insert(&mut conn, &large)
+            .await
+            .unwrap();
+        for (user_ref, role) in &members {
+            queries::dm_channels::insert_member(
+                &mut *conn, large.id, user_ref, *role, now,
+            )
+            .await
+            .unwrap();
+        }
+        drop(conn);
+        let mut members = HashMap::from(members);
+        members.insert(user.clone(), admin);
+        f.actors.set_dm_members(large.id, members).await.unwrap();
+
+        for id in [dm_channel.id, large.id] {
+            queries::dm_channels::delete(&*f.pool, id).await.unwrap();
+        }
+        for user_ref in [&ben, &cat, &dan] {
+            f.cleanup_user(user_ref).await;
+        }
         f.cleanup().await;
     }
 

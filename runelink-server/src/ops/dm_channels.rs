@@ -32,7 +32,8 @@ use runelink_types::{
 
 use super::{federation, users};
 use crate::{
-    auth::{Session, check_allowed},
+    actors::MemberChanges,
+    auth::{Authorization, Session, check_allowed},
     config::{HostConfig, Locality},
     error::{ApiError, ApiResult},
     queries,
@@ -60,9 +61,23 @@ pub async fn create(
         ApiError::AuthError("DM channels are created for a user".into())
     })?;
     let (content, members) = members(&state.config, creator, new_dm_channel)?;
+    let id = DmChannelId::new();
+    create_with_members(state, Some(session), id, content, members).await
+}
+
+/// Create a DM channel on this host with exactly these members and roles, for
+/// the session's user or, without one, the host itself. The caller chooses its
+/// ID, so that it can store that first, and makes sure that it is new.
+pub async fn create_with_members(
+    state: &AppState,
+    session: Option<&Session>,
+    id: DmChannelId,
+    content: DmChannelContent,
+    members: Vec<(UserRef, DmChannelRole)>,
+) -> ApiResult<DmChannel> {
     let now = crate::db::now();
     let dm_channel = DmChannel {
-        id: DmChannelId::new(),
+        id,
         host: state.config.public_host().clone(),
         content,
         text_channel_id: TextChannelId::new(),
@@ -109,7 +124,10 @@ pub async fn create(
                     dm_channel,
                     members,
                     remote_users,
-                    session.authorization(),
+                    session.map_or_else(
+                        Authorization::host,
+                        Session::authorization,
+                    ),
                 )
                 .await
         }
@@ -614,6 +632,37 @@ pub async fn update_membership(
             session.authorization(),
         )
         .await
+}
+
+/// Give a group DM channel on this host exactly these members and roles, as the
+/// host itself, when something else decides who is in the group. Unlike users'
+/// changes, this may leave it without an admin. New members must be this host's
+/// users, so users of other hosts who left can't return this way.
+#[expect(dead_code, reason = "only hosts that mirror groups need it")]
+pub async fn set_members(
+    state: &AppState,
+    dm_channel_id: DmChannelId,
+    members: HashMap<UserRef, DmChannelRole>,
+) -> ApiResult<()> {
+    let dm_channel_ref = state.config.local_ref(dm_channel_id);
+    let dm_channel = queries::dm_channels::get_by_id(
+        &*state.db_pool,
+        &dm_channel_ref.host,
+        dm_channel_id,
+    )
+    .await?;
+    check_group(&dm_channel)?;
+    let MemberChanges { joined, left } =
+        state.actors.set_dm_members(dm_channel_id, members).await?;
+    for user_ref in joined {
+        state
+            .presence
+            .joined(user_ref, dm_channel_ref.clone().into());
+    }
+    for user_ref in left {
+        state.presence.left(user_ref);
+    }
+    Ok(())
 }
 
 /// Remove a member from a group DM channel, which members may do to leave.
