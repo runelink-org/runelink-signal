@@ -204,6 +204,7 @@ impl Locality<'_> {
 }
 
 #[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 struct RootConfig {
     hosts: Option<Vec<RawHostConfig>>,
     /// The old name for `hosts`.
@@ -238,7 +239,10 @@ fn migrate_servers_to_hosts(path: &Path, contents: &str) {
     );
 }
 
+/// Unknown settings are refused, since a host with a misspelled one could
+/// otherwise be open to more users than meant.
 #[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 struct RawHostConfig {
     public_host: String,
     database_url: String,
