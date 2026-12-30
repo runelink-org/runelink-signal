@@ -33,7 +33,9 @@ check:
 build:
 	$(CARGO) +$(TOOLCHAIN) build
 
+# The end-to-end tests, which TEST_ARGS can include, run the simulator.
 test:
+	$(CARGO) +$(TOOLCHAIN) build -p runelink-signal-simulator
 	$(CARGO) +$(TOOLCHAIN) test $(TEST_ARGS)
 
 # Needs the Postgres server at DATABASE_URL, as sqlx-prepare does, with a role
