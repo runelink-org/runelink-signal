@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT aci FROM signal_account",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "aci",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_account",
+            "name": "aci"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ac783e4698b39f12e815822b02e1db3e2941c93a7e98abc4250de0d1516134d4"
+}

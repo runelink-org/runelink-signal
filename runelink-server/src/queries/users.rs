@@ -150,12 +150,12 @@ pub async fn upsert_remote(
 }
 
 /// The most characters a display name can have.
-pub(super) const MAX_DISPLAY_NAME_CHARS: usize = 64;
+pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
 /// A display name of at most `max_chars`, trimmed. Refuses names without a
 /// visible character, and line breaks and invisible characters other than
 /// those that emoji and some scripts join characters with.
-pub(super) fn normalize_display_name(
+pub fn normalize_display_name(
     name: &str,
     max_chars: usize,
 ) -> ApiResult<String> {

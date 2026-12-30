@@ -11,5 +11,6 @@ pub mod profiles;
 pub mod reactions;
 pub mod read_positions;
 pub mod servers;
+pub mod signal;
 pub mod threads;
 pub mod users;

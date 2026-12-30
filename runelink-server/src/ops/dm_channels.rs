@@ -57,6 +57,7 @@ pub async fn create(
             FederationWsReply::DmChannelsCreate(dm_channel) => dm_channel
         );
     }
+    check_not_signal(state)?;
     let creator = session.user_ref.clone().ok_or_else(|| {
         ApiError::AuthError("DM channels are created for a user".into())
     })?;
@@ -278,6 +279,7 @@ pub async fn cache(
     memberships: &[DmChannelMembership],
 ) -> ApiResult<()> {
     check_cache(&state.config, sender, memberships)?;
+    check_not_signal(state)?;
     // Home hosts may refuse DM channels for their users here later, such as
     // from blocked hosts. For now, all are accepted.
     store_cached(state, memberships, false).await?;
@@ -433,6 +435,7 @@ pub async fn update(
 ) -> ApiResult<DmChannel> {
     match state.config.locality(&dm_channel_ref.host) {
         Locality::Local => {
+            check_not_signal(state)?;
             state
                 .actors
                 .update_dm_channel(
@@ -520,6 +523,7 @@ pub async fn create_membership(
             FederationWsReply::DmMembershipsCreate(membership) => membership
         );
     }
+    check_not_signal(state)?;
     let dm_channel = queries::dm_channels::get_by_id(
         &*state.db_pool,
         &dm_channel_ref.host,
@@ -616,6 +620,7 @@ pub async fn update_membership(
             FederationWsReply::DmMembershipsUpdate(membership) => membership
         );
     }
+    check_not_signal(state)?;
     let dm_channel = queries::dm_channels::get_by_id(
         &*state.db_pool,
         &dm_channel_ref.host,
@@ -638,7 +643,6 @@ pub async fn update_membership(
 /// host itself, when something else decides who is in the group. Unlike users'
 /// changes, this may leave it without an admin. New members must be this host's
 /// users, so users of other hosts who left can't return this way.
-#[expect(dead_code, reason = "only hosts that mirror groups need it")]
 pub async fn set_members(
     state: &AppState,
     dm_channel_id: DmChannelId,
@@ -685,6 +689,7 @@ pub async fn delete_membership(
             FederationWsReply::DmMembershipsDelete => ()
         );
     }
+    check_not_signal(state)?;
     let dm_channel = queries::dm_channels::get_by_id(
         &*state.db_pool,
         &dm_channel_ref.host,
@@ -733,6 +738,17 @@ fn check_one_to_one_membership(
             "{} is not in the one-to-one DM channel",
             membership.user_ref
         )));
+    }
+    Ok(())
+}
+
+/// Chats on a host for a Signal account follow what happens in Signal, so
+/// nobody changes them here.
+fn check_not_signal(state: &AppState) -> ApiResult<()> {
+    if state.config.signal.is_some() {
+        return Err(ApiError::BadRequest(
+            "Chats with Signal can only be started or changed in Signal".into(),
+        ));
     }
     Ok(())
 }

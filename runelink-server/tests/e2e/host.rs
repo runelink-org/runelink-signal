@@ -28,30 +28,39 @@ pub struct TestHost {
     database: String,
     /// Holds the host's config, keys, and log.
     dir: PathBuf,
+    /// More environment variables for the process.
+    env: Vec<(String, String)>,
     process: Option<Child>,
 }
 
 impl TestHost {
     pub async fn start() -> Self {
-        Self::start_with(|_| String::new()).await
+        Self::start_with(|_, _| String::new(), Vec::new()).await
     }
 
     /// Starts a host that only these users may use, given its name.
     pub async fn start_limited(
         allowed_users: impl FnOnce(&Host) -> Vec<UserRef>,
     ) -> Self {
-        Self::start_with(|host| {
-            let users = allowed_users(host)
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            format!("allowed_users = {users:?}\n")
-        })
+        Self::start_with(
+            |host, _| {
+                let users = allowed_users(host)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+                format!("allowed_users = {users:?}\n")
+            },
+            Vec::new(),
+        )
         .await
     }
 
-    /// Starts a host with more settings, given its name.
-    async fn start_with(settings: impl FnOnce(&Host) -> String) -> Self {
+    /// Starts a host with more settings, given its name and directory, and
+    /// environment variables.
+    pub async fn start_with(
+        settings: impl FnOnce(&Host, &Path) -> String,
+        env: Vec<(String, String)>,
+    ) -> Self {
         // The port is free again once this listener drops
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
@@ -64,6 +73,7 @@ impl TestHost {
             host: Host::parse(&format!("127.0.0.1:{port}")).unwrap(),
             database,
             dir,
+            env,
             process: None,
         };
         let sql = format!("CREATE DATABASE {}", host.database);
@@ -73,7 +83,7 @@ impl TestHost {
         let database_url = database_url.as_str();
         let key_dir = host.dir.join("keys");
         let asset_dir = host.asset_dir();
-        let settings = settings(&host.host);
+        let settings = settings(&host.host, &host.dir);
         fs::write(
             host.dir.join("config.toml"),
             format!(
@@ -121,20 +131,26 @@ impl TestHost {
         file.write_all(config.as_bytes()).unwrap();
     }
 
-    /// Runs the host's process, again if it was killed, until it is ready.
-    pub async fn run(&mut self) {
-        assert!(self.process.is_none(), "the host is already running");
+    /// Runs `runelink-server` with the host's config, writing to its log.
+    pub fn command(&self) -> Command {
         let log = File::options()
             .create(true)
             .append(true)
             .open(self.dir.join("log"))
             .unwrap();
-        let process = Command::new(env!("CARGO_BIN_EXE_runelink-server"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runelink-server"));
+        command
             .env("RUNELINK_CONFIG", self.dir.join("config.toml"))
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
             .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+            .stderr(log);
+        command
+    }
+
+    /// Runs the host's process, again if it was killed, until it is ready.
+    pub async fn run(&mut self) {
+        assert!(self.process.is_none(), "the host is already running");
+        let process = self.command().spawn().unwrap();
         let process = self.process.insert(process);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let api_url = self.host.api_url(false);
@@ -150,16 +166,30 @@ impl TestHost {
         .expect("the host didn't start in time");
     }
 
-    /// Runs the host again with another config, given the one it has.
+    /// Restarts the host with its config changed.
     pub async fn restart_with(
         &mut self,
         change: impl FnOnce(String) -> String,
     ) {
         self.kill();
+        self.change_config(change);
+        self.run().await;
+    }
+
+    /// Changes the config, which the host reads when it starts.
+    pub fn change_config(&self, change: impl FnOnce(String) -> String) {
         let path = self.dir.join("config.toml");
         let config = fs::read_to_string(&path).unwrap();
         fs::write(path, change(config)).unwrap();
-        self.run().await;
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// What the host has logged so far.
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log")).unwrap_or_default()
     }
 
     /// Connects to the host's database.
@@ -167,6 +197,16 @@ impl TestHost {
         PgConnection::connect(self.database_url().as_str())
             .await
             .unwrap()
+    }
+
+    /// Asks the process to stop, and waits until it has.
+    pub fn stop(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process};
+
+        let mut process = self.process.take().expect("the host runs");
+        let id = Pid::from_raw(process.id() as i32).unwrap();
+        kill_process(id, Signal::TERM).unwrap();
+        process.wait().unwrap();
     }
 
     /// Stops the process at once, as a crash would.
@@ -182,8 +222,7 @@ impl Drop for TestHost {
     fn drop(&mut self) {
         self.kill();
         if thread::panicking() {
-            let log = fs::read_to_string(self.dir.join("log"));
-            eprintln!("Log of {}:\n{}", self.host, log.unwrap_or_default());
+            eprintln!("Log of {}:\n{}", self.host, self.log());
         }
         let _ = fs::remove_dir_all(&self.dir);
         let sql =

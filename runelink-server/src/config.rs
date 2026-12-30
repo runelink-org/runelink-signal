@@ -13,6 +13,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::asset_storage::StorageConfig;
+use crate::signal::{RawSignalConfig, SignalConfig};
 
 pub type ConfigResult<T> = std::result::Result<T, ConfigError>;
 
@@ -92,6 +93,8 @@ pub struct HostConfig {
     pub public_url: String,
     /// The page of a web client where users log in to connect an app.
     pub login_page: Url,
+    /// The Signal account that this host connects to, if it does.
+    pub signal: Option<SignalConfig>,
 }
 
 impl HostConfig {
@@ -161,6 +164,7 @@ impl HostConfig {
             allowed_users: None,
             public_url: "http://localhost:7000".into(),
             login_page: default_login_page(),
+            signal: None,
         }
     }
 
@@ -289,6 +293,7 @@ struct RawHostConfig {
     public_url: Option<Url>,
     #[serde(default = "default_login_page")]
     login_page: Url,
+    signal: Option<RawSignalConfig>,
 }
 
 impl RawHostConfig {
@@ -365,6 +370,16 @@ impl RawHostConfig {
                     .collect::<ConfigResult<_>>()
             })
             .transpose()?;
+        let signal = self
+            .signal
+            .map(|signal| signal.validate(&host, allowed_users.is_some()))
+            .transpose()
+            .map_err(invalid)?;
+        let allowed_users = match &signal {
+            // Anyone else could otherwise write to the person's contacts
+            Some(signal) => Some(HashSet::from([signal.user.clone()])),
+            None => allowed_users,
+        };
         let bind_port = self.bind_port.unwrap_or(self.public_port);
         let key_dir = self
             .key_dir
@@ -389,11 +404,12 @@ impl RawHostConfig {
             allowed_users,
             public_url: public_origin,
             login_page: self.login_page,
+            signal,
         })
     }
 }
 
-fn parse_user(user: &str) -> Option<UserRef> {
+pub fn parse_user(user: &str) -> Option<UserRef> {
     let (name, host) = user.trim().split_once('@')?;
     let name = validate_username(name).ok()?;
     let host = validate_host(host).ok()?;

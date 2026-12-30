@@ -41,6 +41,7 @@ test:
 # Needs the Postgres server at DATABASE_URL, as sqlx-prepare does, with a role
 # that can create databases.
 test-e2e:
+	$(CARGO) +$(TOOLCHAIN) build -p runelink-signal-simulator
 	$(CARGO) +$(TOOLCHAIN) test --test e2e -- --include-ignored
 
 perf-build:

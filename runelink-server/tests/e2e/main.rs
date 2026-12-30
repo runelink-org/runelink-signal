@@ -8,6 +8,7 @@ mod access;
 mod assets;
 mod profiles;
 mod reactions;
+mod signal;
 mod state_sync;
 
 use std::time::Duration;

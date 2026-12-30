@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::serve::{Listener, ListenerExt};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use sqlx::migrate::Migrator;
 use tokio::{net::TcpListener, sync::RwLock, task::JoinSet};
 
@@ -13,6 +13,7 @@ use crate::{
     key_manager::KeyManager,
     oauth::AuthorizationCodes,
     peer_policy::PeerPolicy,
+    signal::Signal,
     state::AppState,
 };
 
@@ -40,6 +41,7 @@ mod ops;
 mod peer_policy;
 mod presence;
 mod queries;
+mod signal;
 mod state;
 mod ws;
 
@@ -48,11 +50,20 @@ static MIGRATOR: Migrator = sqlx::migrate!();
 
 #[derive(Parser)]
 #[command(version)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Link this host to a Signal account, by scanning a code with the phone
+    LinkSignal,
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Cli::parse();
+    let cli = Cli::parse();
 
     // Initialize logger - reads RUST_LOG environment variable
     // Examples: RUST_LOG=info, RUST_LOG=debug, RUST_LOG=runelink_server=debug
@@ -67,6 +78,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| std::path::PathBuf::from("config.toml"));
     let host_configs = HostConfig::from_toml_file(&config_path)?;
 
+    if let Some(Command::LinkSignal) = cli.command {
+        let mut hosts = host_configs
+            .iter()
+            .filter_map(|host| Some((host, host.signal.as_ref()?)));
+        let (Some((host, signal)), None) = (hosts.next(), hosts.next()) else {
+            return Err(
+                "The config must have exactly one host with a `signal` table"
+                    .into(),
+            );
+        };
+        let db_pool = db::get_pool(host).await?;
+        MIGRATOR.run(&db_pool).await?;
+        signal::check_user(&db_pool, signal).await?;
+        return signal::link(&db_pool, signal, host.secure).await;
+    }
+
     if host_configs.len() > 1 {
         log::info!(
             "Cluster mode inferred from config: starting {} hosts",
@@ -77,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut join_set = JoinSet::new();
+    let mut signals = Vec::new();
 
     for config in host_configs {
         let config = Arc::new(config);
@@ -112,6 +140,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             client_ws_manager.clone(),
             federation_ws_manager.clone(),
         ));
+        let signal = match config.signal.clone() {
+            Some(config) => Some(Arc::new(Signal::new(config)?)),
+            None => None,
+        };
         let app_state = AppState {
             config: config.clone(),
             db_pool: db_pool.clone(),
@@ -142,6 +174,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         MIGRATOR.run(db_pool.as_ref()).await?;
         log::info!("Migrations are up to date for {}.", config.public_host());
+        if let Some(signal) = &config.signal {
+            signal::check_user(&db_pool, signal).await?;
+        }
 
         asset_storage::move_from_disk(&app_state).await?;
 
@@ -149,6 +184,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(ops::federation::run_cache_checks(app_state.clone()));
         tokio::spawn(asset_uploads::run_cleanup(app_state.clone()));
         tokio::spawn(ops::profiles::run_cleanup(app_state.clone()));
+        if let Some(signal) = signal {
+            let run = signal::run(app_state.clone(), signal.clone());
+            signals.push((signal, tokio::spawn(run)));
+        }
 
         let bind_addr = config.bind_addr();
         // Nagle's algorithm can delay a small write while earlier data is
@@ -170,6 +209,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(|e| format!("host {host} exited with error: {e}"))
         });
+    }
+
+    if !signals.is_empty() {
+        tokio::spawn(signal::stop_with_process(signals));
     }
 
     while let Some(join_result) = join_set.join_next().await {

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE signal_conversations SET refusal = $2, expires_in = $3\n        WHERE dm_channel_id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "deefd908a6ae916d030e6718256d7290b6fdf68f360e26a2fa9034e2779d73fd"
+}
