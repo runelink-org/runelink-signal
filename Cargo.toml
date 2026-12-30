@@ -4,6 +4,7 @@ members = [
     "runelink-client",
     "runelink-perf",
     "runelink-server",
+    "runelink-signal-simulator",
     "runelink-tools",
     "runelink-types",
 ]

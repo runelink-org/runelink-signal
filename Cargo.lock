@@ -2606,6 +2606,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "runelink-signal-simulator"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "runelink-tools"
 version = "0.10.11"
 dependencies = [
