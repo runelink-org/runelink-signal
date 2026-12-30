@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE signal_account\n        SET missing_since = CASE WHEN $1 THEN now() END\n        WHERE (missing_since IS NOT NULL) <> $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "425ace9dc47b412378bdcc1afa76675dd0182e226bd167263d525b080bb334cb"
+}

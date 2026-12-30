@@ -12,6 +12,7 @@ use crate::{
     key_manager::KeyManager,
     oauth::AuthorizationCodes,
     peer_policy::PeerPolicy,
+    signal::Signal,
     state::AppState,
 };
 
@@ -36,6 +37,7 @@ mod ops;
 mod peer_policy;
 mod presence;
 mod queries;
+mod signal;
 mod state;
 mod ws;
 
@@ -73,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut join_set = JoinSet::new();
+    let mut signals = Vec::new();
 
     for config in host_configs {
         let config = Arc::new(config);
@@ -103,6 +106,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.asset_dir
                 )
             })?;
+        let signal = match config.signal.clone() {
+            Some(config) => Some(Arc::new(Signal::new(config)?)),
+            None => None,
+        };
         let app_state = AppState {
             config: config.clone(),
             db_pool: db_pool.clone(),
@@ -136,6 +143,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(ops::federation::run_cache_checks(app_state.clone()));
         tokio::spawn(asset_storage::run_cleanup(app_state.clone()));
         tokio::spawn(ops::profiles::run_cleanup(app_state.clone()));
+        if let Some(signal) = signal {
+            let run = signal::run(app_state.clone(), signal.clone());
+            signals.push((signal, tokio::spawn(run)));
+        }
 
         let bind_addr = config.bind_addr();
         // Nagle's algorithm can delay a small write while earlier data is
@@ -157,6 +168,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(|e| format!("host {host} exited with error: {e}"))
         });
+    }
+
+    if !signals.is_empty() {
+        tokio::spawn(signal::stop_with_process(signals));
     }
 
     while let Some(join_result) = join_set.join_next().await {

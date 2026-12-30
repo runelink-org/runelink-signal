@@ -12,6 +12,8 @@ use runelink_types::{
 use serde::Deserialize;
 use url::Url;
 
+use crate::signal::{self, SignalConfig};
+
 pub type ConfigResult<T> = std::result::Result<T, ConfigError>;
 
 #[derive(thiserror::Error, Debug)]
@@ -89,6 +91,8 @@ pub struct HostConfig {
     pub public_url: String,
     /// The page of a web client where users log in to connect an app.
     pub login_page: Url,
+    /// The Signal account that this host connects to, if it does.
+    pub signal: Option<SignalConfig>,
 }
 
 impl HostConfig {
@@ -148,6 +152,7 @@ impl HostConfig {
             allowed_users: None,
             public_url: "http://localhost:7000".into(),
             login_page: default_login_page(),
+            signal: None,
         }
     }
 
@@ -269,6 +274,18 @@ struct RawHostConfig {
     public_url: Option<Url>,
     #[serde(default = "default_login_page")]
     login_page: Url,
+    signal: Option<RawSignalConfig>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct RawSignalConfig {
+    user: String,
+    #[serde(default = "default_signal_command")]
+    command: PathBuf,
+    data_dir: PathBuf,
+    #[serde(default = "default_signal_port")]
+    port: u16,
 }
 
 impl RawHostConfig {
@@ -342,9 +359,47 @@ impl RawHostConfig {
                             ))
                         })
                     })
-                    .collect::<ConfigResult<_>>()
+                    .collect::<ConfigResult<HashSet<_>>>()
             })
             .transpose()?;
+        let signal = match self.signal {
+            None => None,
+            Some(signal) => {
+                // Anyone else could otherwise write to the person's contacts
+                if allowed_users.is_some() {
+                    return Err(invalid(
+                        "a host with a signal section only lets that user use \
+                         it, so allowed_users can't be set too"
+                            .into(),
+                    ));
+                }
+                let user = parse_user(&signal.user).ok_or_else(|| {
+                    invalid(format!(
+                        "`{}` in signal.user isn't `name@host`",
+                        signal.user
+                    ))
+                })?;
+                if user.host == host {
+                    return Err(invalid(
+                        "signal.user must be a user of another host".into(),
+                    ));
+                }
+                Some(SignalConfig {
+                    user,
+                    cli: signal::cli::Config {
+                        host: host.clone(),
+                        command: signal.command,
+                        data_dir: signal.data_dir,
+                        port: signal.port,
+                    },
+                })
+            }
+        };
+        let allowed_users = allowed_users.or_else(|| {
+            signal
+                .as_ref()
+                .map(|signal| HashSet::from([signal.user.clone()]))
+        });
         let bind_port = self.bind_port.unwrap_or(self.public_port);
         let key_dir = self
             .key_dir
@@ -368,6 +423,7 @@ impl RawHostConfig {
             allowed_users,
             public_url: public_origin,
             login_page: self.login_page,
+            signal,
         })
     }
 }
@@ -416,6 +472,14 @@ fn default_min_free_disk_bytes() -> u64 {
 fn default_login_page() -> Url {
     Url::parse("https://app.runelink.chat/authorize")
         .expect("the default login page is a valid URL")
+}
+
+fn default_signal_command() -> PathBuf {
+    "signal-cli".into()
+}
+
+fn default_signal_port() -> u16 {
+    7583
 }
 
 fn default_secure() -> bool {

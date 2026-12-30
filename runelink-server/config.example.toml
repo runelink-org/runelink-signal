@@ -31,3 +31,14 @@ key_dir = "/home/your-user/.local/share/runelink/keys"
 # public_url = "https://example.com"
 # The page of a web client where users log in to connect an app
 # login_page = "https://app.runelink.chat/authorize"
+
+# Makes this a host for one person's Signal account, which only they can use.
+# See the README before you link an account.
+# [hosts.signal]
+# The person, on their home host, which has to be another one
+# user = "alice@example.com"
+# Holds the account's keys, so only this user of the machine should have access
+# data_dir = "/home/your-user/.local/share/runelink/signal-cli"
+# command = "signal-cli"
+# A port that only signal-cli uses. Every user of this machine can connect to it
+# port = 7583
