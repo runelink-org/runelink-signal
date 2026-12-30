@@ -2,32 +2,30 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
 use tokio::time::{self, Instant};
 
-use super::{Error, Result, describe};
+use super::{
+    Error, Result, describe,
+    envelope::{self, Event},
+};
+use crate::signal::Aci;
 
 /// signal-cli sends something at least every 15 seconds.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Something that happened in Signal.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Event {
-    /// The person's contacts or groups may have changed.
-    RosterChanged,
-}
-
 /// A stream of an account's events.
 #[derive(Debug)]
 pub struct Events {
+    aci: Aci,
     response: reqwest::Response,
     parser: Parser,
     last_arrival: Instant,
 }
 
 impl Events {
-    pub(super) fn new(response: reqwest::Response) -> Self {
+    pub(super) fn new(response: reqwest::Response, aci: Aci) -> Self {
         Self {
+            aci,
             response,
             parser: Parser::default(),
             last_arrival: Instant::now(),
@@ -40,7 +38,7 @@ impl Events {
         loop {
             while let Some(raw) = self.parser.next() {
                 if let Some(id) = raw.id {
-                    return Ok((id, parse(&raw.data)));
+                    return Ok((id, envelope::parse(&raw.data, self.aci)));
                 }
             }
             // Counted from the last arrival, as this can be cancelled often
@@ -72,69 +70,6 @@ pub fn count_missed(last_id: Option<&str>, id: &str) -> u64 {
         .filter(|(last_run, _)| *last_run == run)
         .map_or(0, |(_, number)| number);
     number.saturating_sub(last + 1)
-}
-
-#[derive(Deserialize)]
-struct Received {
-    envelope: Envelope,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Envelope {
-    data_message: Option<DataMessage>,
-    sync_message: Option<SyncMessage>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncMessage {
-    sent_message: Option<DataMessage>,
-    /// Which of the phone's lists changed.
-    #[serde(rename = "type")]
-    kind: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DataMessage {
-    group_info: Option<GroupInfo>,
-}
-
-#[derive(Deserialize)]
-struct GroupInfo {
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-fn parse(data: &str) -> Option<Event> {
-    match serde_json::from_str::<Received>(data) {
-        Ok(received) => received.envelope.into_event(),
-        Err(error) => {
-            // The message itself could quote what someone wrote
-            log::warn!(
-                "Skipping a Signal event that isn't understood ({:?} error at \
-                 column {})",
-                error.classify(),
-                error.column()
-            );
-            None
-        }
-    }
-}
-
-impl Envelope {
-    fn into_event(self) -> Option<Event> {
-        let mut data = self.data_message;
-        if let Some(sync) = self.sync_message {
-            if sync.kind.is_some() {
-                return Some(Event::RosterChanged);
-            }
-            data = sync.sent_message;
-        }
-        let group = data?.group_info?;
-        (group.kind == "UPDATE").then_some(Event::RosterChanged)
-    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

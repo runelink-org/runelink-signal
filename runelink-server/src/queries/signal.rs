@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 
-use runelink_types::{Host, UserRef, dm_channel::DmChannelId};
+use runelink_types::{
+    Host, UserRef, channel::TextChannelId, dm_channel::DmChannelId,
+    message::MessageId, read_position::MessagePosition,
+};
+use sqlx::PgExecutor;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -80,7 +84,6 @@ pub async fn set_last_event_id(pool: &DbPool, id: &str) -> ApiResult<()> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Chat {
     /// With one contact, or with oneself.
-    #[expect(dead_code, reason = "only their messages create these")]
     Contact(Uuid),
     Group(String),
 }
@@ -145,23 +148,217 @@ pub async fn update_conversation(
     Ok(())
 }
 
-/// The DM channels of the groups that this host has.
-pub async fn get_groups(
+/// The DM channels that this host has for chats.
+pub async fn get_conversations(
     pool: &DbPool,
-) -> ApiResult<HashMap<String, DmChannelId>> {
+) -> ApiResult<HashMap<Chat, DmChannelId>> {
     let rows = sqlx::query!(
         r#"
-        SELECT group_id AS "group_id!",
+        SELECT contact_aci, group_id,
             dm_channel_id AS "dm_channel_id: DmChannelId"
         FROM signal_conversations
         JOIN dm_channels ON id = dm_channel_id
-        WHERE group_id IS NOT NULL
         "#
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|row| (row.group_id, row.dm_channel_id))
+        .filter_map(|row| {
+            let chat = match (row.contact_aci, row.group_id) {
+                (Some(aci), _) => Chat::Contact(aci),
+                (None, Some(id)) => Chat::Group(id),
+                (None, None) => return None,
+            };
+            Some((chat, row.dm_channel_id))
+        })
+        .collect())
+}
+
+/// How Signal names a message, or one version of an edited one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageKey {
+    pub dm_channel_id: DmChannelId,
+    pub author_aci: Uuid,
+    /// In Unix milliseconds.
+    pub sent_at: i64,
+}
+
+/// Names one version of a message by its author and the time it was sent, in
+/// Unix milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub author: Uuid,
+    pub sent_at: i64,
+}
+
+/// The message that a key names. The inner option is empty if it was deleted
+/// before it arrived.
+pub async fn find_message(
+    pool: &DbPool,
+    key: MessageKey,
+) -> ApiResult<Option<Option<MessageId>>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT message_id AS "message_id: MessageId" FROM signal_messages
+        WHERE dm_channel_id = $1 AND author_aci = $2 AND sent_at = $3
+        "#,
+        key.dm_channel_id.as_uuid(),
+        key.author_aci,
+        key.sent_at,
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| row.message_id))
+}
+
+/// Remember which message a key names, or that it was deleted.
+pub async fn insert_message(
+    executor: impl PgExecutor<'_>,
+    key: MessageKey,
+    message_id: Option<MessageId>,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO signal_messages (
+            dm_channel_id, author_aci, sent_at, message_id
+        )
+        VALUES ($1, $2, $3, $4)
+        "#,
+        key.dm_channel_id.as_uuid(),
+        key.author_aci,
+        key.sent_at,
+        message_id.map(|id| id.as_uuid()),
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Forget which messages from before a time were deleted before they arrived.
+pub async fn forget_deletions(pool: &DbPool, before: i64) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        DELETE FROM signal_messages WHERE message_id IS NULL AND sent_at < $1
+        "#,
+        before,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// When the latest version of a message was sent.
+pub async fn latest_version(
+    pool: &DbPool,
+    message_id: MessageId,
+) -> ApiResult<Option<i64>> {
+    Ok(sqlx::query_scalar!(
+        "SELECT max(sent_at) FROM signal_messages WHERE message_id = $1",
+        message_id.as_uuid(),
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn insert_expiration(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+    expires_at: OffsetDateTime,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO signal_expirations (message_id, expires_at)
+        VALUES ($1, $2)
+        ON CONFLICT (message_id) DO NOTHING
+        "#,
+        message_id.as_uuid(),
+        expires_at,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// When the next message disappears.
+pub async fn next_expiration(
+    pool: &DbPool,
+) -> ApiResult<Option<OffsetDateTime>> {
+    Ok(
+        sqlx::query_scalar!("SELECT min(expires_at) FROM signal_expirations")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// The messages that should be gone by now, with their text channels.
+pub async fn get_expired(
+    pool: &DbPool,
+) -> ApiResult<Vec<(MessageId, TextChannelId)>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id AS "id: MessageId",
+            text_channel_id AS "text_channel_id: TextChannelId"
+        FROM signal_expirations
+        JOIN messages ON id = message_id
+        WHERE expires_at <= now()
+        "#
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.id, row.text_channel_id))
+        .collect())
+}
+
+pub async fn delete_expiration(
+    pool: &DbPool,
+    message_id: MessageId,
+) -> ApiResult<()> {
+    sqlx::query!(
+        "DELETE FROM signal_expirations WHERE message_id = $1",
+        message_id.as_uuid(),
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Where a message is.
+pub struct Located {
+    pub dm_channel_id: DmChannelId,
+    pub text_channel_id: TextChannelId,
+    pub message: MessagePosition,
+}
+
+/// Find messages by how Signal names one of their versions. The same name can
+/// be in several chats, though that hardly happens.
+pub async fn locate(pool: &DbPool, target: Target) -> ApiResult<Vec<Located>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT dm_channel_id AS "dm_channel_id: DmChannelId",
+            text_channel_id AS "text_channel_id: TextChannelId",
+            id AS "id: MessageId",
+            created_at
+        FROM signal_messages
+        JOIN messages ON id = message_id
+        WHERE author_aci = $1 AND sent_at = $2
+        "#,
+        target.author,
+        target.sent_at,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Located {
+            dm_channel_id: row.dm_channel_id,
+            text_channel_id: row.text_channel_id,
+            message: MessagePosition {
+                id: row.id,
+                created_at: row.created_at,
+            },
+        })
         .collect())
 }

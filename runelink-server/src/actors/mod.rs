@@ -80,6 +80,7 @@ use crate::{
     db::{self, DbPool},
     error::{ApiError, ApiResult},
     queries,
+    signal::Import,
     ws::{ClientWsManager, FederationWsManager},
 };
 
@@ -1216,6 +1217,40 @@ impl Actors {
     ) -> ApiResult<Message> {
         let op = MessageOp::Create(new_message);
         self.message_op(text_channel_id, op, auth).await
+    }
+
+    /// Store a message that was sent in Signal.
+    pub async fn import_message(
+        &self,
+        text_channel_id: TextChannelId,
+        new_message: NewMessage,
+        import: Import,
+    ) -> ApiResult<Message> {
+        self.import(text_channel_id, MessageOp::Create(new_message), import)
+            .await
+    }
+
+    /// Apply an edit that was made in Signal.
+    pub async fn import_edit(
+        &self,
+        text_channel_id: TextChannelId,
+        message_id: MessageId,
+        update: MessageUpdate,
+        import: Import,
+    ) -> ApiResult<Message> {
+        let op = MessageOp::Update { message_id, update };
+        self.import(text_channel_id, op, import).await
+    }
+
+    async fn import(
+        &self,
+        text_channel_id: TextChannelId,
+        op: MessageOp,
+        import: Import,
+    ) -> ApiResult<Message> {
+        let op = MessageOp::Import(Box::new(op), import);
+        self.message_op(text_channel_id, op, Authorization::host())
+            .await
     }
 
     pub async fn update_message(

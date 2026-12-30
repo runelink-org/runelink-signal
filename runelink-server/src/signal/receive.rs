@@ -10,31 +10,64 @@ use std::time::Duration;
 use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 
 use super::{
-    Aci, RETRY_DELAY, Result, Signal,
-    cli::{Event, count_missed},
-    conversations,
+    Aci, Error, RETRY_DELAY, Result, Signal,
+    cli::{self, Event, count_missed},
+    conversations, messages, reading,
 };
-use crate::{queries, state::AppState};
+use crate::{
+    ops,
+    queries::{self, signal::Target},
+    state::AppState,
+};
 
 /// How often to check that signal-cli still has the account, since it doesn't
 /// tell when the phone removes it.
 const CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
+/// How often to try applying an event while nothing seems to be down.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// How long to wait before checking again whether something is still down.
+const OUTAGE_DELAY: Duration = Duration::from_secs(15);
+
 const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Receives until this host stops, after what signal-cli had left.
 pub(super) async fn run(state: &AppState, signal: &Signal) {
+    let mut failed = None;
     while !signal.cli.is_stopping() {
         signal.cli.wait_until_up().await;
-        if let Err(error) = receive(state, signal).await {
+        // Signal keeps new messages meanwhile, and signal-cli only the latest
+        if !is_healthy(state, signal).await {
+            log::warn!(
+                "Waiting for the database and {} before receiving from Signal",
+                signal.config.user.host
+            );
+            time::sleep(OUTAGE_DELAY).await;
+            continue;
+        }
+        if let Err(error) = receive(state, signal, &mut failed).await {
             log::warn!("Stopped receiving from Signal: {error}");
         }
         time::sleep(RETRY_DELAY).await;
     }
 }
 
-/// Receives events until something fails or the account is gone.
-async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
+/// Whether what every chat needs is there: the database and the person's home
+/// host.
+async fn is_healthy(state: &AppState, signal: &Signal) -> bool {
+    let user_ref = signal.config.user.clone();
+    queries::signal::find_account(&state.db_pool).await.is_ok()
+        && ops::users::get_by_ref(state, user_ref).await.is_ok()
+}
+
+/// Receives events until something fails or the account is gone. The event that
+/// couldn't be applied last is kept with how often that failed.
+async fn receive(
+    state: &AppState,
+    signal: &Signal,
+    failed: &mut Option<(String, u32)>,
+) -> Result<()> {
     let Some(aci) = find_account(state, signal).await? else {
         return Ok(());
     };
@@ -42,7 +75,7 @@ async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
         queries::signal::get_last_event_id(&state.db_pool).await?;
     let mut events = signal.cli.events(aci, last_event_id.as_deref()).await?;
     // After connecting, so that changes from now on arrive as events
-    conversations::sync(state, signal, aci).await?;
+    sync(state, signal, aci).await?;
     log::info!("Receiving from Signal");
     let mut checks = interval(CHECK_INTERVAL);
     let mut syncs = interval(SYNC_INTERVAL);
@@ -57,8 +90,22 @@ async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
                          only keeps the latest"
                     );
                 }
-                if let Some(event) = event {
-                    apply(state, signal, aci, event).await?;
+                if let Some(event) = event
+                    && let Err(error) = apply(state, signal, aci, event).await
+                {
+                    let attempts = match failed.take() {
+                        Some((last, attempts)) if last == id => attempts + 1,
+                        _ => 1,
+                    };
+                    // Later ones wait for it, but not forever for one that
+                    // can't be applied, which anyone could send
+                    if attempts < MAX_ATTEMPTS
+                        || is_outage(state, signal, &error).await
+                    {
+                        *failed = Some((id, attempts));
+                        return Err(error);
+                    }
+                    log::error!("Skipping a Signal event: {error}");
                 }
                 queries::signal::set_last_event_id(&state.db_pool, &id)
                     .await?;
@@ -66,7 +113,7 @@ async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
             }
             // In case a change came without an event
             _ = syncs.tick() => {
-                conversations::sync(state, signal, aci).await?;
+                sync(state, signal, aci).await?;
             }
             _ = checks.tick() => {
                 if find_account(state, signal).await? != Some(aci) {
@@ -75,6 +122,27 @@ async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
             }
         }
     }
+}
+
+/// Mirrors contacts and groups. If only some of that works, the rest is tried
+/// again later.
+async fn sync(state: &AppState, signal: &Signal, aci: Aci) -> Result<()> {
+    match conversations::sync(state, signal, aci).await {
+        Err(error) if !is_outage(state, signal, &error).await => {
+            log::error!("Couldn't mirror all contacts and groups: {error}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Whether something failed because something is down, rather than because it
+/// can't work.
+async fn is_outage(state: &AppState, signal: &Signal, error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Cli(cli::Error::Unreachable(_) | cli::Error::Interrupted(_))
+    ) || !is_healthy(state, signal).await
 }
 
 /// Ticks after each period, but not at once.
@@ -110,6 +178,40 @@ async fn apply(
     event: Event,
 ) -> Result<()> {
     match event {
-        Event::RosterChanged => conversations::sync(state, signal, aci).await,
+        Event::RosterChanged => sync(state, signal, aci).await,
+        Event::Message(message) => {
+            let sent = Target {
+                author: message.author,
+                sent_at: message.sent_at,
+            };
+            messages::receive(state, signal, aci, message).await?;
+            // Writing there on the phone reads the chat, too
+            if sent.author == aci {
+                reading::read(state, signal, &[sent]).await?;
+            }
+            Ok(())
+        }
+        Event::Read(read) => reading::read(state, signal, &read).await,
+        Event::Edit {
+            target_sent_at,
+            message,
+        } => messages::edit(state, signal, aci, target_sent_at, message).await,
+        Event::Delete {
+            chat,
+            by,
+            author,
+            target_sent_at,
+        } => {
+            messages::delete(
+                state,
+                signal,
+                aci,
+                chat,
+                by,
+                author,
+                target_sent_at,
+            )
+            .await
+        }
     }
 }

@@ -24,6 +24,7 @@ use crate::{
     auth::Authorization,
     error::{ApiError, ApiResult},
     queries,
+    signal::Import,
 };
 
 #[derive(Debug)]
@@ -43,6 +44,8 @@ pub(super) enum MessageOp {
         update: MessageUpdate,
     },
     Delete(MessageId),
+    /// One of the above that was done in Signal.
+    Import(Box<MessageOp>, Import),
 }
 
 #[derive(Debug)]
@@ -291,6 +294,12 @@ async fn apply(
     now: OffsetDateTime,
 ) -> ApiResult<Message> {
     match op {
+        MessageOp::Import(op, import) => {
+            let op = Box::pin(apply(conn, host, text_channel_id, *op, now));
+            let message = op.await?;
+            import.store(conn, message.id).await?;
+            Ok(message)
+        }
         MessageOp::Create(new_message) => {
             if let Some(reply_to) = new_message.reply_to {
                 check_reply_target(conn, host, text_channel_id, reply_to)

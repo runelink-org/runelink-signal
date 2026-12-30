@@ -6,14 +6,15 @@
 //!
 //! - [`conversations`] mirrors the person's contacts and groups.
 //! - [`link`](mod@link) links the account.
-//! - [`receive`] applies what happens in Signal, in order.
+//! - [`receive`] applies what happens in Signal, in order, for which
+//!   [`messages`] has the messages, and [`reading`] what was read on the phone.
 
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::join_all;
 #[cfg(unix)]
 use tokio::signal::unix;
-use tokio::{task::JoinHandle, time};
+use tokio::{sync::Notify, task::JoinHandle, time};
 use uuid::Uuid;
 
 use crate::{db::DbPool, error::ApiError, queries, state::AppState};
@@ -22,10 +23,14 @@ pub mod cli;
 mod config;
 mod conversations;
 mod link;
+mod markdown;
+mod messages;
+mod reading;
 mod receive;
 
 pub use config::{RawSignalConfig, SignalConfig};
 pub use link::link;
+pub use messages::Import;
 
 /// How long to wait before trying again after something failed.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -38,12 +43,15 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Signal {
     pub config: SignalConfig,
     cli: cli::Client,
+    /// Told when a new message will disappear.
+    expirations: Notify,
 }
 
 impl Signal {
     pub fn new(config: SignalConfig) -> reqwest::Result<Self> {
         Ok(Self {
             cli: cli::Client::new(config.cli.port)?,
+            expirations: Notify::new(),
             config,
         })
     }
@@ -92,10 +100,16 @@ fn shorten(text: String, max_chars: usize, note: &str) -> String {
 /// Runs signal-cli and keeps this host in step with it, for as long as the
 /// host runs.
 pub async fn run(state: AppState, signal: Arc<Signal>) {
-    tokio::join!(
-        cli::run_process(&signal.config.cli, &signal.cli),
-        receive::run(&state, &signal),
-    );
+    // Until signal-cli is stopped for good, and what it still had is applied
+    tokio::select! {
+        _ = async {
+            tokio::join!(
+                cli::run_process(&signal.config.cli, &signal.cli),
+                receive::run(&state, &signal),
+            )
+        } => {}
+        () = messages::expire(&state, &signal) => {}
+    }
 }
 
 /// Once this process is asked to stop, stops signal-cli first, which would

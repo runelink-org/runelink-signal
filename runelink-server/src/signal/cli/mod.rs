@@ -15,12 +15,14 @@ use tokio::{
     time,
 };
 
-pub use events::{Event, Events, count_missed};
+pub use envelope::{Event, Message, Text};
+pub use events::{Events, count_missed};
 pub use process::{Process, run as run_process};
 pub use roster::{Contact, Group};
 
 use super::Aci;
 
+mod envelope;
 mod events;
 mod process;
 mod roster;
@@ -297,7 +299,7 @@ impl Client {
                 response.status()
             )));
         }
-        Ok(Events::new(response))
+        Ok(Events::new(response, aci))
     }
 }
 

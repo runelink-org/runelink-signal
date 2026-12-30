@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT dm_channel_id AS \"dm_channel_id: DmChannelId\",\n            text_channel_id AS \"text_channel_id: TextChannelId\",\n            id AS \"id: MessageId\",\n            created_at\n        FROM signal_messages\n        JOIN messages ON id = message_id\n        WHERE author_aci = $1 AND sent_at = $2\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "dm_channel_id: DmChannelId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_messages",
+            "name": "dm_channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "text_channel_id: TextChannelId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "text_channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "id: MessageId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ce95846012f3a4470ebce03937c99783061f3da066af43a11821b58c5a4f541d"
+}
