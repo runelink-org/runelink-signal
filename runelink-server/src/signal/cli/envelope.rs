@@ -45,6 +45,12 @@ pub enum Event {
     },
     /// The person read these on their phone.
     Read(Vec<Target>),
+    Typing {
+        chat: Chat,
+        who: Aci,
+        /// Whether they stopped.
+        stopped: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,6 +158,7 @@ struct Envelope {
     data_message: Option<DataMessage>,
     edit_message: Option<EditMessage>,
     sync_message: Option<SyncMessage>,
+    typing_message: Option<TypingMessage>,
 }
 
 /// What the person's phone or another device of theirs did.
@@ -171,6 +178,14 @@ struct SyncMessage {
 struct ReadMessage {
     sender_uuid: Option<Aci>,
     timestamp: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TypingMessage {
+    action: String,
+    /// Missing in one-to-one chats.
+    group_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -293,6 +308,15 @@ fn log_skipped(error: &serde_json::Error) {
 impl Envelope {
     fn into_event(self, own: Aci) -> Option<Event> {
         let source = self.source_uuid?;
+        if let Some(typing) = self.typing_message {
+            return Some(Event::Typing {
+                chat: typing
+                    .group_id
+                    .map_or(Chat::Contact(source), Chat::Group),
+                who: source,
+                stopped: typing.action == "STOPPED",
+            });
+        }
         let Some(sync) = self.sync_message else {
             return match self.edit_message {
                 Some(edit) => edit.into_event(source, Some(source)),

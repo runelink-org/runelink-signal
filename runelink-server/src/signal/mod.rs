@@ -10,6 +10,7 @@
 //! - [`receive`] applies what happens in Signal, in order, for which
 //!   [`messages`] has the messages, and [`reading`] what was read on the phone.
 //! - [`outbox`] sends what the person does here.
+//! - [`typing`] passes on who is typing, both ways.
 //! - [`notices`] is what this host itself tells the person, and [`safety`]
 //!   asks them about safety numbers that changed.
 
@@ -25,7 +26,7 @@ use futures_util::future::join_all;
 #[cfg(unix)]
 use tokio::signal::unix;
 use tokio::{
-    sync::Notify,
+    sync::{Notify, mpsc},
     task::JoinHandle,
     time::{self, Instant},
 };
@@ -45,6 +46,7 @@ mod outbox;
 mod reading;
 mod receive;
 mod safety;
+mod typing;
 
 pub use config::{RawSignalConfig, SignalConfig};
 pub use link::link;
@@ -70,6 +72,8 @@ pub struct Signal {
     expirations: Notify,
     /// When the person was told things that others can cause.
     told: Mutex<Vec<Instant>>,
+    /// Told when the person started or stopped typing.
+    pub typing: Notify,
 }
 
 impl Signal {
@@ -80,6 +84,7 @@ impl Signal {
             creating: tokio::sync::Mutex::default(),
             expirations: Notify::new(),
             told: Mutex::default(),
+            typing: Notify::new(),
             config,
         })
     }
@@ -141,18 +146,21 @@ pub async fn run(state: AppState, signal: Arc<Signal>) {
         log::error!("Couldn't create the user for notices: {error}");
         tokio::time::sleep(RETRY_DELAY).await;
     }
+    let (typing, typing_changes) = mpsc::unbounded_channel();
     // Until signal-cli is stopped for good, and what it still had is applied
     tokio::select! {
         _ = async {
             tokio::join!(
                 cli::run_process(&signal.config.cli, &signal.cli),
-                receive::run(&state, &signal),
+                receive::run(&state, &signal, &typing),
             )
         } => {}
         _ = async {
             tokio::join!(
                 outbox::run(&state, &signal),
                 messages::expire(&state, &signal),
+                typing::show(&state, typing_changes),
+                typing::tell(&state, &signal),
             )
         } => {}
     }

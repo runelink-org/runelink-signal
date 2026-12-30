@@ -99,6 +99,7 @@ async fn state(State(world): State<Shared>) -> Json<Value> {
         "people": world.people,
         "groups": world.groups,
         "messages": world.messages,
+        "typing_in": world.typing,
         "waiting_events": world.queue.len(),
     }))
 }

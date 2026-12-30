@@ -247,6 +247,23 @@ pub fn group_update(group: &Group, sent_at: i64) -> Value {
     data
 }
 
+pub fn typing(
+    world: &World,
+    from: &str,
+    chat: &Chat,
+    sent_at: i64,
+    stop: bool,
+) -> Value {
+    let mut typing = json!({
+        "action": if stop { "STOPPED" } else { "STARTED" },
+        "timestamp": sent_at,
+    });
+    if let Chat::Group(id) = chat {
+        merge(&mut typing, json!({ "groupId": id }));
+    }
+    envelope(world, from, sent_at, json!({ "typingMessage": typing }))
+}
+
 pub fn read_on_phone(world: &World, message: &Message, sent_at: i64) -> Value {
     let author = person(world, &message.from);
     let content = json!({

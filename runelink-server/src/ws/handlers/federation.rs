@@ -520,6 +520,9 @@ pub(super) async fn handle_federation_update(
 
         FederationWsUpdate::PresenceTypingUpdated(typing) => {
             state.presence.home_typing_updated(typing);
+            if let Some(signal) = &state.signal {
+                signal.typing.notify_one();
+            }
         }
 
         FederationWsUpdate::PresenceTypingRelayed(OwnedChannelTyping {

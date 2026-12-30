@@ -13,6 +13,7 @@ use crate::{
 
 /// Sending to a large group takes a while.
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+const TYPING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// signal-cli's codes for commands that it surely didn't carry out: mistakes,
 /// untrusted safety numbers, rate limits, captchas, and wrong parameters.
@@ -188,6 +189,20 @@ impl Client {
         let mut params = recipient(aci, chat);
         params["targetTimestamp"] = json!(sent_at);
         self.call_to_send("remoteDelete", chat, params).await
+    }
+
+    /// Tell a chat that the person started typing there, or stopped.
+    pub async fn send_typing(
+        &self,
+        aci: Aci,
+        chat: &Chat,
+        stop: bool,
+    ) -> Result<()> {
+        let mut params = recipient(aci, chat);
+        params["stop"] = json!(stop);
+        self.call::<Value>("sendTyping", params, TYPING_TIMEOUT)
+            .await
+            .map(|_| ())
     }
 
     /// Only fails if signal-cli can't be reached, so that nothing was sent.

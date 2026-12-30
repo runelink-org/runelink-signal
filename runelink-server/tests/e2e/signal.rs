@@ -13,6 +13,7 @@ use runelink_types::{
     ClientWsReply, ClientWsRequest, DmChannel, Message, MessageUpdate,
     NewMessage, UserRef,
     dm_channel::{DmChannelMember, DmChannelRole},
+    presence::ChannelTyping,
 };
 use serde_json::{Value, json};
 use tokio::time::{self, Instant};
@@ -812,4 +813,46 @@ async fn chats_are_started_with_contacts() {
     setup.send(&chat, "Hi Cara").await;
     let sent = setup.signal.wait_for_message("Hi Cara").await;
     assert_eq!(sent["chat"], json!({ "with": "cara" }));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn typing_is_passed_on() {
+    let mut setup = Setup::new().await;
+    setup.signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    let hi = setup.wait_for_message(&ben, "Hi").await;
+    let channel = ben.text_channel_ref();
+    let ben_ref = hi.author.map(UserRef::from).unwrap();
+    for (stop, expected) in [(false, vec![ben_ref]), (true, Vec::new())] {
+        setup
+            .signal
+            .act(json!({ "action": "typing", "from": "ben", "stop": stop }))
+            .await;
+        let typing = setup.me.next_typing().await;
+        let ChannelTyping {
+            text_channel_ref,
+            user_refs,
+        } = typing;
+        assert_eq!(text_channel_ref, channel);
+        assert_eq!(user_refs, expected);
+    }
+
+    for (channels, expected) in [
+        (vec![channel.clone()], json!([{ "with": "ben" }])),
+        (vec![], json!([])),
+    ] {
+        request!(
+            setup.me,
+            ClientWsRequest::PresenceTypingUpdate {
+                text_channel_refs: channels,
+            },
+            ClientWsReply::PresenceTypingUpdate => ()
+        );
+        wait_for("the typing in Signal", async || {
+            let state = setup.signal.state().await;
+            (state["typing_in"] == expected).then_some(())
+        })
+        .await;
+    }
 }

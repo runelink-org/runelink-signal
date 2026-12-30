@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT contact_aci, group_id\n        FROM signal_conversations\n        JOIN dm_channels ON id = dm_channel_id\n        WHERE text_channel_id = $1 AND refusal IS NULL AND NOT is_stopped\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "contact_aci",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_conversations",
+            "name": "contact_aci"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "group_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signal_conversations",
+            "name": "group_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "6a7af75803b1f0ab31650554b0aa35faa32edc552a27f9bcb711ee94a55d9ec5"
+}

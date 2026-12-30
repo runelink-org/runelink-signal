@@ -127,6 +127,7 @@ impl World {
             "send" => self.send(parse(params)?, fault),
             "remoteDelete" => self.remote_delete(parse(params)?, fault),
             "trust" => self.trust(parse(params)?),
+            "sendTyping" => self.send_typing(parse(params)?),
             _ => Err(Failure::new(METHOD_NOT_FOUND, "Method not implemented")),
         }
     }
@@ -385,6 +386,15 @@ impl World {
         self.release_untrusted();
         Ok(json!({}))
     }
+
+    fn send_typing(&mut self, params: Typing) -> CommandResult {
+        let chat = self.chat_of(&params.target)?;
+        self.typing.retain(|typing| *typing != chat);
+        if !params.stop {
+            self.typing.push(chat);
+        }
+        Ok(json!({}))
+    }
 }
 
 #[derive(Deserialize)]
@@ -414,4 +424,12 @@ struct Trust {
     recipient: String,
     #[serde(default)]
     trust_all_known_keys: bool,
+}
+
+#[derive(Deserialize)]
+struct Typing {
+    #[serde(flatten)]
+    target: Target,
+    #[serde(default)]
+    stop: bool,
 }

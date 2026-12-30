@@ -107,6 +107,7 @@ Then do things in the simulated Signal from another terminal:
 
     export SIGNAL_SIMULATOR=$SIGNAL_SIMULATOR
     target/debug/signal-simulator act say ben "Hi there"
+    target/debug/signal-simulator act typing ben
     target/debug/signal-simulator act fault rate_limit
     target/debug/signal-simulator state
 

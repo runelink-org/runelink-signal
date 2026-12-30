@@ -60,6 +60,16 @@ pub enum Action {
         from: String,
         text: String,
     },
+    /// Start or stop typing
+    Typing {
+        from: String,
+        #[arg(long)]
+        #[serde(default)]
+        to: Option<String>,
+        #[arg(long)]
+        #[serde(default)]
+        stop: bool,
+    },
     /// Read a message, and with it those before it, on the phone
     Read {
         text: String,
@@ -314,6 +324,8 @@ pub struct World {
     pub is_offline: bool,
     pub orders: Vec<Order>,
     pub send_faults: VecDeque<Fault>,
+    /// Whom the linked device tells that the person is typing.
+    pub typing: Vec<Chat>,
     duplicates_next: bool,
     last_delivery: u64,
     last_time: i64,
@@ -636,6 +648,11 @@ impl World {
                         data,
                     ));
                 }
+            }
+            Action::Typing { from, to, stop } => {
+                let chat = self.chat(&from, to.as_deref())?;
+                let now = self.now();
+                self.deliver(shapes::typing(self, &from, &chat, now, stop));
             }
             Action::Read { text } => {
                 let index = self.message_index(&text)?;

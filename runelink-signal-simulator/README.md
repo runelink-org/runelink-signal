@@ -84,6 +84,7 @@ Everything here comes from the source and the JSON schemas of signal-cli 0.14.11
 - [ ] If a contact's account is gone, signal-cli looks up their number and sends to whoever has it now. `recipientAddress` then has the other one's `uuid`, or none.
 - [ ] The chat's timer applies to what is sent without naming it.
 - [ ] `noteToSelf` reaches the phone.
+- [ ] Contacts see typing for about 15 seconds after each `sendTyping`.
 
 ### Contacts and groups
 

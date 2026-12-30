@@ -25,7 +25,7 @@ Agents and apps that are connected to your RuneLink account can read and send to
 - **Text** from others shows exactly as they wrote it, without any formatting. Your own Markdown is sent as you typed it.
 - **Photos, videos, files, stickers, polls**, and other things that can't be shown are only mentioned, such as `[Photo: open Signal to view it]`. signal-cli is told to never download them, view-once media included, though it could in the rare case that it starts while Signal can't be reached and is asked for the account right when that changes. Files can't be sent from here yet, and are refused. Reactions, receipts, stories, and calls are left out, and text over 2 KB is cut.
 - **Disappearing messages** are deleted here when their time is over, counted from when they arrive or are sent here. A short one can be gone before you see it, but your phone still has it.
-- **Reading** a message on your phone marks it as read here, but not the other way around.
+- **Reading** a message on your phone marks it as read here, but not the other way around. **Typing** shows both ways.
 - **Starting a chat** with a contact only works on this host, such as with `rune dm create --user <CONTACT> --target-host <THIS HOST>`. Clients that create DM channels on your home host, such as the web client, get an error, since other hosts can't reach your contacts.
 - **Groups** follow Signal: who is in them, who is an admin, and their titles. Change them on your phone.
 

@@ -7,12 +7,15 @@
 
 use std::time::Duration;
 
-use tokio::time::{self, Instant, Interval, MissedTickBehavior};
+use tokio::{
+    sync::mpsc,
+    time::{self, Instant, Interval, MissedTickBehavior},
+};
 
 use super::{
     Aci, Error, RETRY_DELAY, Result, Signal,
     cli::{self, Event, count_missed},
-    conversations, markdown, messages, notices, reading, safety,
+    conversations, markdown, messages, notices, reading, safety, typing,
 };
 use crate::{
     ops,
@@ -55,7 +58,11 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const NEW_KEY_DELAY: Duration = Duration::from_secs(3);
 
 /// Receives until this host stops, after what signal-cli had left.
-pub(super) async fn run(state: &AppState, signal: &Signal) {
+pub(super) async fn run(
+    state: &AppState,
+    signal: &Signal,
+    typing: &mpsc::UnboundedSender<typing::Change>,
+) {
     let mut failed = None;
     let mut missing_since = None;
     while !signal.cli.is_stopping() {
@@ -70,7 +77,8 @@ pub(super) async fn run(state: &AppState, signal: &Signal) {
             continue;
         }
         let received =
-            receive(state, signal, &mut failed, &mut missing_since).await;
+            receive(state, signal, typing, &mut failed, &mut missing_since)
+                .await;
         signal.set_connected(false);
         if let Err(error) = received {
             log::warn!("Stopped receiving from Signal: {error}");
@@ -92,6 +100,7 @@ async fn is_healthy(state: &AppState, signal: &Signal) -> bool {
 async fn receive(
     state: &AppState,
     signal: &Signal,
+    typing: &mpsc::UnboundedSender<typing::Change>,
     failed: &mut Option<(String, u32)>,
     missing_since: &mut Option<Instant>,
 ) -> Result<()> {
@@ -116,7 +125,7 @@ async fn receive(
                     syncs.reset_after(NEW_KEY_DELAY);
                 }
                 if let Some(event) = event
-                    && let Err(error) = apply(state, signal, aci, event).await
+                    && let Err(error) = apply(state, signal, aci, typing, event).await
                 {
                     let attempts = match failed.take() {
                         Some((last, attempts)) if last == id => attempts + 1,
@@ -229,6 +238,7 @@ async fn apply(
     state: &AppState,
     signal: &Signal,
     aci: Aci,
+    typing: &mpsc::UnboundedSender<typing::Change>,
     event: Event,
 ) -> Result<()> {
     match event {
@@ -259,10 +269,20 @@ async fn apply(
             // Writing there on the phone reads the chat, too
             if sent.author == aci {
                 reading::read(state, signal, &[sent]).await?;
+            } else {
+                let _ = typing.send((sent.author, None));
             }
             Ok(())
         }
         Event::Read(read) => reading::read(state, signal, &read).await,
+        Event::Typing { chat, who, stopped } => {
+            // Someone who only starts a chat by typing has none yet
+            if let Some(dm_channel) = conversations::find(state, &chat).await? {
+                let channel = (!stopped).then_some(dm_channel.text_channel_id);
+                let _ = typing.send((who, channel));
+            }
+            Ok(())
+        }
         Event::Edit {
             target_sent_at,
             message,

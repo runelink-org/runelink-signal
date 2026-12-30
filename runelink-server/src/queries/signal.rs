@@ -649,6 +649,25 @@ pub async fn is_rewritten(
     .await?)
 }
 
+/// The chat that a text channel is for, if the person can write there.
+pub async fn find_open_chat(
+    pool: &DbPool,
+    text_channel_id: TextChannelId,
+) -> ApiResult<Option<Chat>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT contact_aci, group_id
+        FROM signal_conversations
+        JOIN dm_channels ON id = dm_channel_id
+        WHERE text_channel_id = $1 AND refusal IS NULL AND NOT is_stopped
+        "#,
+        text_channel_id.as_uuid(),
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|row| Chat::from_columns(row.contact_aci, row.group_id)))
+}
+
 /// Forget how Signal names a message, once it surely wasn't sent, along with
 /// what else was to be sent about it.
 pub async fn forget_message(

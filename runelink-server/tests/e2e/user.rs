@@ -14,6 +14,7 @@ use runelink_types::{
     ServerChannelKind, ServerMembership, ServerRef, ServerVisibility,
     SignupRequest, TextChannelRef, TokenResponse, UserAssetLimits,
     UserAssetLimitsUpdate, UserRef,
+    presence::ChannelTyping,
     server::{JoinedServer, ServerMove},
     thread::{NewServerThread, ServerThread},
 };
@@ -570,6 +571,15 @@ impl TestUser {
     pub async fn next_message(&mut self) -> Message {
         self.next_update(|update| match update {
             ClientWsUpdate::MessageUpserted(message) => Some(message),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits until who is typing in a channel changes.
+    pub async fn next_typing(&mut self) -> ChannelTyping {
+        self.next_update(|update| match update {
+            ClientWsUpdate::PresenceTypingUpdated(typing) => Some(typing),
             _ => None,
         })
         .await
