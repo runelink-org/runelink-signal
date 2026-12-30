@@ -152,44 +152,49 @@ pub async fn upsert_remote(
 }
 
 /// The most characters a display name can have.
-pub(super) const MAX_DISPLAY_NAME_CHARS: usize = 64;
+pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+/// Whether a character joins others in emoji and some scripts.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Whether a character breaks lines or shows nothing, other than those that
+/// join others.
+pub fn is_hidden(c: char) -> bool {
+    // Letters, marks, and symbols that show nothing
+    let is_blank = matches!(
+        c,
+        '\u{34f}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{ffa0}'
+    );
+    is_blank
+        || !is_joiner(c)
+            && matches!(
+                c.general_category(),
+                GeneralCategory::Control
+                    | GeneralCategory::Format
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+                    | GeneralCategory::Unassigned
+            )
+}
 
 /// A display name of at most `max_chars`, trimmed. Refuses names without a
 /// visible character, and line breaks and invisible characters other than
 /// those that emoji and some scripts join characters with.
-pub(super) fn normalize_display_name(
+pub fn normalize_display_name(
     name: &str,
     max_chars: usize,
 ) -> ApiResult<String> {
     let name = name.trim();
-    // Letters, marks, and symbols that show nothing
-    let is_blank = |c| {
-        matches!(
-            c,
-            '\u{34f}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{17b4}'
-                | '\u{17b5}'
-                | '\u{2800}'
-                | '\u{3164}'
-                | '\u{ffa0}'
-        )
-    };
-    let is_joiner =
-        |c| matches!(c, '\u{200c}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}');
-    let error = if name.chars().any(|c| {
-        is_blank(c)
-            || !is_joiner(c)
-                && matches!(
-                    c.general_category(),
-                    GeneralCategory::Control
-                        | GeneralCategory::Format
-                        | GeneralCategory::LineSeparator
-                        | GeneralCategory::ParagraphSeparator
-                        | GeneralCategory::Unassigned
-                )
-    }) {
+    let error = if name.chars().any(is_hidden) {
         "Display name cannot have line breaks or invisible characters".into()
     } else if name.chars().all(|c| {
         is_joiner(c)

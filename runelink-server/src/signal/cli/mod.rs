@@ -17,11 +17,13 @@ use tokio::{
 
 pub use events::{Event, Events, count_missed};
 pub use process::{Process, run as run_process};
+pub use roster::{Contact, Group};
 
 use super::Aci;
 
 mod events;
 mod process;
+mod roster;
 
 /// How long commands that only read signal-cli's own data may take.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);

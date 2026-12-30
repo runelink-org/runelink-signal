@@ -6,6 +6,7 @@ mod host;
 mod user;
 mod assets;
 mod profiles;
+mod signal;
 
 use std::time::Duration;
 

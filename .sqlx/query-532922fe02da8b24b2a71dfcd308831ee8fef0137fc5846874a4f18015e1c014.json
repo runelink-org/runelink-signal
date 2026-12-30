@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH inserted AS (\n            INSERT INTO signal_conversations (\n                dm_channel_id, contact_aci, group_id\n            )\n            VALUES ($1, $2, $3)\n            ON CONFLICT DO NOTHING\n            RETURNING dm_channel_id\n        )\n        SELECT dm_channel_id AS \"dm_channel_id!: DmChannelId\" FROM inserted\n        UNION ALL\n        SELECT dm_channel_id FROM signal_conversations\n        WHERE contact_aci = $2 OR group_id = $3\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "dm_channel_id!: DmChannelId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "532922fe02da8b24b2a71dfcd308831ee8fef0137fc5846874a4f18015e1c014"
+}

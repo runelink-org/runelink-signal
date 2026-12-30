@@ -12,9 +12,9 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Something that happened in Signal.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Event {
-    /// When its sender says that they sent it, in Unix milliseconds.
-    pub timestamp: i64,
+pub enum Event {
+    /// The person's contacts or groups may have changed.
+    RosterChanged,
 }
 
 /// A stream of an account's events.
@@ -74,19 +74,42 @@ pub fn count_missed(last_id: Option<&str>, id: &str) -> u64 {
     number.saturating_sub(last + 1)
 }
 
+#[derive(Deserialize)]
+struct Received {
+    envelope: Envelope,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Envelope {
+    data_message: Option<DataMessage>,
+    sync_message: Option<SyncMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncMessage {
+    sent_message: Option<DataMessage>,
+    /// Which of the phone's lists changed.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataMessage {
+    group_info: Option<GroupInfo>,
+}
+
+#[derive(Deserialize)]
+struct GroupInfo {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 fn parse(data: &str) -> Option<Event> {
-    #[derive(Deserialize)]
-    struct Received {
-        envelope: Envelope,
-    }
-    #[derive(Deserialize)]
-    struct Envelope {
-        timestamp: i64,
-    }
     match serde_json::from_str::<Received>(data) {
-        Ok(received) => Some(Event {
-            timestamp: received.envelope.timestamp,
-        }),
+        Ok(received) => received.envelope.into_event(),
         Err(error) => {
             // The message itself could quote what someone wrote
             log::warn!(
@@ -97,6 +120,20 @@ fn parse(data: &str) -> Option<Event> {
             );
             None
         }
+    }
+}
+
+impl Envelope {
+    fn into_event(self) -> Option<Event> {
+        let mut data = self.data_message;
+        if let Some(sync) = self.sync_message {
+            if sync.kind.is_some() {
+                return Some(Event::RosterChanged);
+            }
+            data = sync.sent_message;
+        }
+        let group = data?.group_info?;
+        (group.kind == "UPDATE").then_some(Event::RosterChanged)
     }
 }
 

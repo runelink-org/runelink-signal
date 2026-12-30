@@ -4,6 +4,7 @@
 //! something else could take its place. The rest works with this host's own
 //! types and stores everything in its database:
 //!
+//! - [`conversations`] mirrors the person's contacts and groups.
 //! - [`link`](mod@link) links the account.
 //! - [`receive`] applies what happens in Signal, in order.
 
@@ -19,6 +20,7 @@ use uuid::Uuid;
 use crate::{db::DbPool, error::ApiError, queries, state::AppState};
 
 pub mod cli;
+mod conversations;
 mod link;
 mod receive;
 
@@ -83,6 +85,15 @@ pub async fn check_user(
         .into()),
         _ => Ok(()),
     }
+}
+
+/// Cuts off a text that is too long, and ends it with a note about that.
+fn shorten(text: String, max_chars: usize, note: &str) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let kept = max_chars - note.chars().count();
+    text.chars().take(kept).chain(note.chars()).collect()
 }
 
 /// Runs signal-cli and keeps this host in step with it, for as long as the

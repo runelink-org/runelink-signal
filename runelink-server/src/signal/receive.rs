@@ -5,17 +5,22 @@
 //! any interruption. An event can therefore arrive twice, but is only lost if
 //! signal-cli stops before this host has applied it.
 
-use tokio::time::{self, Instant, MissedTickBehavior};
+use std::time::Duration;
+
+use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 
 use super::{
     Aci, RETRY_DELAY, Result, Signal,
     cli::{Event, count_missed},
+    conversations,
 };
 use crate::{queries, state::AppState};
 
 /// How often to check that signal-cli still has the account, since it doesn't
 /// tell when the phone removes it.
-const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
+const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Receives until this host stops, after what signal-cli had left.
 pub(super) async fn run(state: &AppState, signal: &Signal) {
@@ -36,10 +41,11 @@ async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
     let mut last_event_id =
         queries::signal::get_last_event_id(&state.db_pool).await?;
     let mut events = signal.cli.events(aci, last_event_id.as_deref()).await?;
+    // After connecting, so that changes from now on arrive as events
+    conversations::sync(state, signal, aci).await?;
     log::info!("Receiving from Signal");
-    let mut checks =
-        time::interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL);
-    checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut checks = interval(CHECK_INTERVAL);
+    let mut syncs = interval(SYNC_INTERVAL);
     loop {
         tokio::select! {
             event = events.next() => {
@@ -52,11 +58,15 @@ async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
                     );
                 }
                 if let Some(event) = event {
-                    apply(state, event).await?;
+                    apply(state, signal, aci, event).await?;
                 }
                 queries::signal::set_last_event_id(&state.db_pool, &id)
                     .await?;
                 last_event_id = Some(id);
+            }
+            // In case a change came without an event
+            _ = syncs.tick() => {
+                conversations::sync(state, signal, aci).await?;
             }
             _ = checks.tick() => {
                 if find_account(state, signal).await? != Some(aci) {
@@ -65,6 +75,13 @@ async fn receive(state: &AppState, signal: &Signal) -> Result<()> {
             }
         }
     }
+}
+
+/// Ticks after each period, but not at once.
+fn interval(period: Duration) -> Interval {
+    let mut interval = time::interval_at(Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
 }
 
 /// The account to receive for, if signal-cli has it. Only the one that this
@@ -89,7 +106,13 @@ async fn find_account(
     Ok(None)
 }
 
-async fn apply(_state: &AppState, event: Event) -> Result<()> {
-    log::debug!("Ignoring a Signal event sent at {}", event.timestamp);
-    Ok(())
+async fn apply(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    event: Event,
+) -> Result<()> {
+    match event {
+        Event::RosterChanged => conversations::sync(state, signal, aci).await,
+    }
 }
