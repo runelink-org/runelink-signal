@@ -1,5 +1,7 @@
 //! The DM channel actor: one DM channel and its memberships.
 
+use std::collections::HashMap;
+
 use runelink_types::{
     channel::TextChannelOwner,
     dm_channel::{
@@ -51,10 +53,22 @@ pub(super) enum DmChannelOp {
         profile_id: ProfileId,
         update: ProfileUpdate,
     },
+    /// Give the DM channel exactly these members and roles. This is for the
+    /// host, when something else decides who is in a group, so it may leave the
+    /// group without an admin. New members must be this host's users, as other
+    /// hosts would have to cache their memberships first.
+    SetMembers(HashMap<UserRef, DmChannelRole>),
     /// Remove a member. When the last admin leaves, the member who joined
     /// first becomes one, and when the last member leaves, the DM channel is
     /// deleted.
     DeleteMember(UserRef),
+}
+
+/// What became of a group DM channel whose members were set.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MemberChanges {
+    pub joined: Vec<UserRef>,
+    pub left: Vec<UserRef>,
 }
 
 #[derive(Debug)]
@@ -62,6 +76,7 @@ pub(super) enum DmChannelOutput {
     DmChannel(DmChannel),
     Membership(Box<FullDmChannelMembership>),
     Profile(FullProfile),
+    MembersSet(MemberChanges),
     Done,
 }
 
@@ -121,6 +136,7 @@ async fn apply(
             members,
             remote_users,
         } => {
+            check_member_count(ctx, members.len())?;
             // In a stable order, so that concurrent creations lock users in
             // the same order.
             let mut remote_users = remote_users;
@@ -177,12 +193,7 @@ async fn apply(
                     "{user_ref} is already a member of the group DM channel"
                 )));
             }
-            if state.members.len() >= ctx.config.max_group_dm_members {
-                return Err(ApiError::BadRequest(format!(
-                    "Group DM channels on this host have at most {} members",
-                    ctx.config.max_group_dm_members
-                )));
-            }
+            check_member_count(ctx, state.members.len() + 1)?;
             if let Some(remote_user) = &remote_user {
                 queries::users::upsert_remote(&mut *conn, remote_user).await?;
             }
@@ -257,6 +268,88 @@ async fn apply(
             ))
         }
 
+        DmChannelOp::SetMembers(members) => {
+            // A lower limit than before doesn't keep a group as it is
+            if members.is_empty() || members.len() > state.members.len() {
+                check_member_count(ctx, members.len())?;
+            }
+            let mut outcome = Outcome::unchanged(DmChannelOutput::Done);
+            let mut changes = MemberChanges::default();
+            let mut left = state
+                .members
+                .keys()
+                .filter(|user_ref| !members.contains_key(user_ref))
+                .cloned()
+                .collect::<Vec<_>>();
+            left.sort_by_cached_key(ToString::to_string);
+            let mut members = members.into_iter().collect::<Vec<_>>();
+            // New members first, so that one who joins alone hears of that
+            // before all else
+            members.sort_by_cached_key(|(user_ref, _)| {
+                (state.members.contains_key(user_ref), user_ref.to_string())
+            });
+            for (user_ref, role) in members {
+                let old_role = state.members.get(&user_ref).copied();
+                if old_role == Some(role.into()) {
+                    continue;
+                }
+                if old_role.is_some() {
+                    queries::dm_channels::update_member(
+                        &mut *conn,
+                        dm_channel_id,
+                        &user_ref,
+                        role,
+                    )
+                    .await?;
+                } else {
+                    if ctx.config.locality(&user_ref.host).is_remote() {
+                        return Err(ApiError::BadRequest(format!(
+                            "{user_ref}'s home host has to be asked first"
+                        )));
+                    }
+                    queries::dm_channels::insert_member(
+                        &mut *conn,
+                        dm_channel_id,
+                        &user_ref,
+                        role,
+                        OffsetDateTime::now_utc(),
+                    )
+                    .await?;
+                    outcome = outcome
+                        .with_seeded_read_positions(
+                            ctx,
+                            conn,
+                            TextChannelOwner::DmChannel(dm_channel_id),
+                            user_ref.clone(),
+                        )
+                        .await?;
+                    changes.joined.push(user_ref.clone());
+                }
+                let membership =
+                    get_membership(ctx, conn, dm_channel_id, &user_ref).await?;
+                outcome.updates.push(membership_upserted(membership));
+                outcome
+                    .changes
+                    .push(Change::AddMember(user_ref, role.into()));
+            }
+            for user_ref in left {
+                queries::dm_channels::delete_member(
+                    &mut *conn,
+                    dm_channel_id,
+                    &user_ref,
+                )
+                .await?;
+                outcome.updates.push(membership_deleted(
+                    ctx.config.local_ref(dm_channel_id),
+                    user_ref.clone(),
+                ));
+                outcome.changes.push(Change::RemoveMember(user_ref.clone()));
+                changes.left.push(user_ref);
+            }
+            outcome.output = DmChannelOutput::MembersSet(changes);
+            Ok(outcome)
+        }
+
         DmChannelOp::DeleteMember(user_ref) => {
             queries::dm_channels::delete_member(
                 &mut *conn,
@@ -311,6 +404,21 @@ async fn apply(
             Ok(outcome)
         }
     }
+}
+
+fn check_member_count(ctx: &ActorCtx, count: usize) -> ApiResult<()> {
+    let max = ctx.config.max_group_dm_members;
+    if count == 0 {
+        return Err(ApiError::BadRequest(
+            "A group DM channel needs a member".into(),
+        ));
+    }
+    if count > max {
+        return Err(ApiError::BadRequest(format!(
+            "Group DM channels on this host have at most {max} members"
+        )));
+    }
+    Ok(())
 }
 
 /// The outcome of adding a member or changing their role.
