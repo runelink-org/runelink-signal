@@ -88,14 +88,13 @@ pub async fn create_with_members(
 
     // Every member must exist, and remote members' records are stored along
     // with the DM channel.
-    let users = futures_util::future::try_join_all(
-        members
-            .iter()
-            .map(|(user_ref, _)| users::get_by_ref(state, user_ref.clone())),
-    )
+    let users = futures_util::future::try_join_all(members.iter().map(
+        |(user_ref, _)| users::get_profile(state, session, user_ref.clone()),
+    ))
     .await?;
     let remote_users = users
         .into_iter()
+        .map(|profile| profile.user)
         .filter(|user| state.config.locality(&user.host).is_remote())
         .collect::<Vec<User>>();
 
@@ -528,7 +527,9 @@ pub async fn create_membership(
     .await?;
     check_group(&dm_channel)?;
     // First, since it forgets an earlier account with the name
-    let user = users::get_by_ref(state, user_ref.clone()).await?;
+    let user = users::get_profile(state, Some(session), user_ref.clone())
+        .await?
+        .user;
     // The actor checks this again. Checking first keeps the user's home host
     // from caching a new membership over the one they have.
     if queries::dm_channels::find_role(&*state.db_pool, dm_channel.id, user_ref)

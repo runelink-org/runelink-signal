@@ -1,3 +1,4 @@
+use super::authorize_client;
 use crate::{
     auth::{Principal, Requirement, authorize},
     error::ApiResult,
@@ -53,12 +54,10 @@ pub async fn get_by_ref(
 ) -> ApiResult<impl IntoResponse> {
     debug!("GET /users/{host}/{name}");
     let user_ref = UserRef::new(name, host);
-    if state.config.allowed_users.is_some() {
-        let principal =
-            Principal::from_client_headers(&headers, &state).await?;
-        authorize(&state, principal, Requirement::Always).await?;
-    }
-    let profile = ops::users::get_profile(&state, user_ref).await?;
+    let session = authorize_client(&state, &headers, Requirement::Always).await;
+    let session = ops::users::lookup_session(&state, session)?;
+    let profile =
+        ops::users::get_profile(&state, session.as_ref(), user_ref).await?;
     Ok((StatusCode::OK, Json(profile)))
 }
 

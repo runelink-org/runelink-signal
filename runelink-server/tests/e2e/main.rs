@@ -377,6 +377,22 @@ async fn limited_hosts_refuse_other_hosts_users() {
     assert_eq!(carol.dm_channels().await.len(), 3);
     assert_eq!(alice.dm_channels().await.len(), 3);
 
+    // Listed users also find those who aren't, but nobody else does
+    host.execute(&format!(
+        "INSERT INTO users (name, host, role) VALUES ('dave', '{}', 'user')",
+        host.host
+    ))
+    .await;
+    let dave = UserRef::new("dave".into(), host.host.clone());
+    assert_eq!(alice.look_up(&dave).await.unwrap(), dave);
+    assert_refused(
+        bob.request(ClientWsRequest::UsersGetByRef {
+            user_ref: dave.clone(),
+        })
+        .await,
+    );
+    alice.create_dm(&dave, &peer.host).await.unwrap();
+
     // Their own home host asks for them, over HTTP too
     let profile = requests::users::fetch_by_ref(
         &reqwest::Client::builder().no_proxy().build().unwrap(),

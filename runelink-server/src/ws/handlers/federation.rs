@@ -528,8 +528,20 @@ pub(super) async fn handle_federation_request(
             if state.config.locality(&user_ref.host).is_remote() {
                 return Err(ApiError::NotFound);
             }
-            check_allowed(&state.config, &user_ref)?;
-            let profile = ops::users::get_profile(state, user_ref).await?;
+            if delegated_user_ref.is_some() {
+                authorize_federation(
+                    state,
+                    conn_id,
+                    delegated_user_ref,
+                    Requirement::Federation,
+                )
+                .await?;
+            } else {
+                // Peers also ask on their own about those who act on them
+                check_allowed(&state.config, &user_ref)?;
+            }
+            let profile =
+                ops::users::get_profile(state, None, user_ref).await?;
             Ok(FederationWsReply::UsersGetByRef(profile))
         }
 

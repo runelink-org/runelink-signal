@@ -152,7 +152,7 @@ Anyone can sign up on a host, and users of any other host can use it. To limit i
 
 - The list has names rather than accounts. Whoever signs up with a listed name on the host first gets access, and so does whoever takes over a listed name on another host, so the listed users' home hosts are trusted.
 - Anyone can still list the host's discoverable servers.
-- Everyone on a listed user's home host can still look up the listed users, and add them to DM channels on their own host.
+- Everyone on a listed user's home host can still look up the listed users, and add them to DM channels on their own host. Only the listed users can look up the host's other users, such as those who aren't listed, and their own home host has to be new enough to say who asks.
 - Users of other hosts who already are in its servers and DM channels stay in them. They can't use them, but still receive messages if a listed user has the same home host. Remove them from servers and groups first. One-to-one DM channels with them can't be ended, so don't write in those.
 - Users of the host who aren't listed keep their accounts. They can't log in, and what they are still logged in with only tells them their own account.
 

@@ -52,27 +52,56 @@ pub async fn get_by_ref(
     state: &AppState,
     user_ref: UserRef,
 ) -> ApiResult<User> {
-    Ok(get_profile(state, user_ref).await?.user)
+    Ok(get_profile(state, None, user_ref).await?.user)
 }
 
-/// Find a user with their profile, which only their home host has (public).
+/// Who looks a user up, which anyone may do, even without a valid login, unless
+/// the host is limited to some users.
+pub fn lookup_session(
+    state: &AppState,
+    session: ApiResult<Session>,
+) -> ApiResult<Option<Session>> {
+    match session {
+        Err(error) if state.config.allowed_users.is_some() => Err(error),
+        session => Ok(session.ok()),
+    }
+}
+
+/// Find a user with their profile, which only their home host has (public). It
+/// is only told which of this host's users asks if it refuses to answer without
+/// that, as hosts that are limited to some users do.
 pub async fn get_profile(
     state: &AppState,
+    session: Option<&Session>,
     user_ref: UserRef,
 ) -> ApiResult<UserProfile> {
     if state.config.locality(&user_ref.host).is_local() {
         queries::users::get_profile(&*state.db_pool, user_ref).await
     } else {
         let host = user_ref.host.clone();
-        let profile = federation::request!(
-            state,
-            &host,
-            None,
-            FederationWsRequest::UsersGetByRef {
-                user_ref: user_ref.clone()
-            },
-            FederationWsReply::UsersGetByRef(profile) => profile
-        )?;
+        let ask = async |session| {
+            federation::request!(
+                state,
+                &host,
+                session,
+                FederationWsRequest::UsersGetByRef {
+                    user_ref: user_ref.clone()
+                },
+                FederationWsReply::UsersGetByRef(profile) => profile
+            )
+        };
+        // Other hosts' users can't be acted for
+        let session = session.filter(|session| {
+            session.user_ref.as_ref().is_some_and(|user_ref| {
+                state.config.locality(&user_ref.host).is_local()
+            })
+        });
+        let profile = match ask(None).await {
+            Err(ApiError::AuthError(_)) if session.is_some() => {
+                ask(session).await?
+            }
+            profile => profile?,
+        };
         if profile.user.as_ref() != user_ref {
             return Err(ApiError::BadRequest(format!(
                 "{host} returned another user than {user_ref}"

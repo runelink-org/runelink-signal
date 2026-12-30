@@ -233,10 +233,12 @@ pub(super) async fn handle_client_request(
         }
 
         ClientWsRequest::UsersGetByRef { user_ref } => {
-            if state.config.allowed_users.is_some() {
-                authorize_client(state, conn_id, Requirement::Always).await?;
-            }
-            let profile = ops::users::get_profile(state, user_ref).await?;
+            let session =
+                authorize_client(state, conn_id, Requirement::Always).await;
+            let session = ops::users::lookup_session(state, session)?;
+            let profile =
+                ops::users::get_profile(state, session.as_ref(), user_ref)
+                    .await?;
             Ok(ClientWsReply::UsersGetByRef(profile))
         }
 
