@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE signal_new_keys SET is_confirmed = TRUE WHERE message_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9c94d2e22eeef807eabfafba2edc5b7532e5c11006784cbd331930e507e85eb7"
+}

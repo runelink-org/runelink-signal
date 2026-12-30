@@ -1,9 +1,10 @@
 //! The `[hosts.signal]` table of a host's config.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use runelink_types::{Host, UserRef};
 use serde::Deserialize;
+use tokio::sync::Notify;
 
 use super::cli;
 use crate::config::parse_user;
@@ -14,6 +15,8 @@ pub struct SignalConfig {
     /// The person whose Signal account it is, on their home host.
     pub user: UserRef,
     pub cli: cli::Config,
+    /// Told when there is something new to send, or it can be sent again.
+    pub outbox: Arc<Notify>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -64,6 +67,7 @@ impl RawSignalConfig {
                 data_dir: self.data_dir,
                 port: self.port,
             },
+            outbox: Arc::default(),
         })
     }
 }

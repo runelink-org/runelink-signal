@@ -13,11 +13,22 @@ use crate::{
 /// The character that stands for a mention in a message's text.
 const MENTION: char = '\u{fffc}';
 
+const UNTRUSTED: &str = "UntrustedIdentityException";
+
 /// Something that happened in Signal.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     /// The person's contacts or groups may have changed.
     RosterChanged,
+    /// Something is from someone whose key signal-cli doesn't trust. It keeps
+    /// that until it does.
+    Untrusted,
+    /// Something couldn't be decrypted, which is from this account if
+    /// signal-cli can tell.
+    Undecryptable(Option<Aci>),
+    /// The person's phone sent something to an account that signal-cli doesn't
+    /// know.
+    Unaddressed,
     Message(Message),
     Edit {
         /// When the version that it replaces was sent.
@@ -60,7 +71,7 @@ pub struct Quote {
 /// Text in which mentions still need names.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Text {
-    body: String,
+    pub body: String,
     mentions: Vec<Mention>,
 }
 
@@ -123,6 +134,15 @@ impl Text {
 #[derive(Deserialize)]
 struct Received {
     envelope: Option<Envelope>,
+    /// Why the envelope has no content.
+    exception: Option<Exception>,
+}
+
+#[derive(Deserialize)]
+struct Exception {
+    /// The name of its Java class.
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -243,7 +263,16 @@ struct GroupInfo {
 /// such as reactions and calls. It is for the account with this ID.
 pub(super) fn parse(data: &str, own: Aci) -> Option<Event> {
     match serde_json::from_str::<Received>(data) {
-        Ok(received) => received.envelope?.into_event(own),
+        Ok(received) => {
+            let envelope = received.envelope?;
+            match received.exception {
+                Some(exception) if exception.kind == UNTRUSTED => {
+                    Some(Event::Untrusted)
+                }
+                Some(_) => Some(Event::Undecryptable(envelope.source_uuid)),
+                None => envelope.into_event(own),
+            }
+        }
         Err(error) => {
             log_skipped(&error);
             None
@@ -301,7 +330,9 @@ impl Envelope {
 
 impl EditMessage {
     fn into_event(self, source: Aci, other: Option<Aci>) -> Option<Event> {
-        let chat = self.data_message.chat(other)?;
+        let Some(chat) = self.data_message.chat(other) else {
+            return Some(Event::Unaddressed);
+        };
         Some(Event::Edit {
             target_sent_at: self.target_sent_timestamp,
             message: self.data_message.into_message(chat, source)?,
@@ -313,14 +344,10 @@ impl DataMessage {
     /// `other` is who a one-to-one chat is with. signal-cli may only know their
     /// phone number, and then there is no telling whose chat it is.
     fn chat(&self, other: Option<Aci>) -> Option<Chat> {
-        let chat = match &self.group_info {
+        match &self.group_info {
             Some(group) => Some(Chat::Group(group.group_id.clone())),
             None => other.map(Chat::Contact),
-        };
-        if chat.is_none() {
-            log::warn!("Skipping a Signal message to an unknown account");
         }
-        chat
     }
 
     fn into_event(self, source: Aci, other: Option<Aci>) -> Option<Event> {
@@ -329,7 +356,9 @@ impl DataMessage {
         if is_group_update || self.is_expiration_update {
             return Some(Event::RosterChanged);
         }
-        let chat = self.chat(other)?;
+        let Some(chat) = self.chat(other) else {
+            return Some(Event::Unaddressed);
+        };
         if let Some(delete) = self.remote_delete {
             return Some(Event::Delete {
                 chat,

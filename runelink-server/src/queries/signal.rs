@@ -1,20 +1,36 @@
 use std::collections::HashMap;
 
 use runelink_types::{
-    Host, UserRef, channel::TextChannelId, dm_channel::DmChannelId,
-    message::MessageId, read_position::MessagePosition,
+    Host, UserRef,
+    channel::TextChannelId,
+    dm_channel::DmChannelId,
+    message::{MessageId, MessageIdempotencyKey},
+    read_position::MessagePosition,
 };
-use sqlx::PgExecutor;
+use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{db::DbPool, error::ApiResult};
 
-/// The Signal account this host serves, once it was linked to one.
-pub async fn find_account(pool: &DbPool) -> ApiResult<Option<Uuid>> {
-    Ok(sqlx::query_scalar!("SELECT aci FROM signal_account")
-        .fetch_optional(pool)
-        .await?)
+/// The Signal account this host serves.
+#[derive(Clone, Copy, Debug)]
+pub struct Account {
+    pub aci: Uuid,
+    /// Whether the person was told that signal-cli lacks it.
+    pub is_lost: bool,
+}
+
+/// Nothing until this host is first linked.
+pub async fn find_account(pool: &DbPool) -> ApiResult<Option<Account>> {
+    Ok(sqlx::query_as!(
+        Account,
+        r#"
+        SELECT aci, lost_at IS NOT NULL AS "is_lost!" FROM signal_account
+        "#
+    )
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Store which account this host serves, and whose it is.
@@ -65,6 +81,116 @@ pub async fn upsert_user_created_at(
     .await?)
 }
 
+pub async fn set_lost(pool: &DbPool, lost: bool) -> ApiResult<()> {
+    sqlx::query!(
+        "UPDATE signal_account SET lost_at = CASE WHEN $1 THEN now() END",
+        lost,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The DM channel for notices, chosen now if there is none. It may not exist
+/// yet.
+pub async fn upsert_notices_dm_channel(
+    pool: &DbPool,
+) -> ApiResult<DmChannelId> {
+    Ok(sqlx::query_scalar!(
+        r#"
+        UPDATE signal_account
+        SET notices_dm_channel_id = coalesce(notices_dm_channel_id, $1)
+        RETURNING notices_dm_channel_id AS "id!: DmChannelId"
+        "#,
+        DmChannelId::new().as_uuid(),
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Someone's new key that the person was told about, and wants to trust.
+pub struct ConfirmedKey {
+    pub aci: Uuid,
+    pub fingerprint: String,
+    /// The notice that told them.
+    pub message_id: MessageId,
+    pub text_channel_id: TextChannelId,
+}
+
+/// The new key of someone that the person was told about last.
+pub async fn find_new_key(
+    pool: &DbPool,
+    aci: Uuid,
+) -> ApiResult<Option<String>> {
+    Ok(sqlx::query_scalar!(
+        "SELECT fingerprint FROM signal_new_keys WHERE aci = $1",
+        aci,
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn upsert_new_key(
+    pool: &DbPool,
+    aci: Uuid,
+    fingerprint: &str,
+    message_id: MessageId,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO signal_new_keys (aci, fingerprint, message_id)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (aci) DO UPDATE
+        SET fingerprint = $2, message_id = $3, is_confirmed = FALSE
+        "#,
+        aci,
+        fingerprint,
+        message_id.as_uuid(),
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Returns whether the message is the latest notice about someone's key.
+pub async fn confirm_new_key(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+) -> ApiResult<bool> {
+    let result = sqlx::query!(
+        "UPDATE signal_new_keys SET is_confirmed = TRUE WHERE message_id = $1",
+        message_id.as_uuid(),
+    )
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn next_confirmed_key(
+    pool: &DbPool,
+) -> ApiResult<Option<ConfirmedKey>> {
+    Ok(sqlx::query_as!(
+        ConfirmedKey,
+        r#"
+        SELECT aci, fingerprint, messages.id AS "message_id: MessageId",
+            text_channel_id AS "text_channel_id: TextChannelId"
+        FROM signal_new_keys
+        JOIN messages ON messages.id = message_id
+        WHERE is_confirmed
+        LIMIT 1
+        "#
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn delete_new_key(pool: &DbPool, aci: Uuid) -> ApiResult<()> {
+    sqlx::query!("DELETE FROM signal_new_keys WHERE aci = $1", aci)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn get_last_event_id(pool: &DbPool) -> ApiResult<Option<String>> {
     Ok(
         sqlx::query_scalar!("SELECT last_event_id FROM signal_account")
@@ -94,6 +220,16 @@ impl Chat {
             Self::Contact(aci) => (Some(*aci), None),
             Self::Group(id) => (None, Some(id)),
         }
+    }
+
+    /// The schema makes sure that there is always one.
+    fn from_columns(
+        contact_aci: Option<Uuid>,
+        group_id: Option<String>,
+    ) -> Option<Self> {
+        contact_aci
+            .map(Self::Contact)
+            .or_else(|| group_id.map(Self::Group))
     }
 }
 
@@ -165,11 +301,7 @@ pub async fn get_conversations(
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let chat = match (row.contact_aci, row.group_id) {
-                (Some(aci), _) => Chat::Contact(aci),
-                (None, Some(id)) => Chat::Group(id),
-                (None, None) => return None,
-            };
+            let chat = Chat::from_columns(row.contact_aci, row.group_id)?;
             Some((chat, row.dm_channel_id))
         })
         .collect())
@@ -361,4 +493,324 @@ pub async fn locate(pool: &DbPool, target: Target) -> ApiResult<Vec<Located>> {
             },
         })
         .collect())
+}
+
+/// What Signal says about sending in a DM channel's chat.
+pub struct Conversation {
+    /// Why nothing can be sent there.
+    pub refusal: Option<String>,
+    /// Whether another account got what was meant for the contact.
+    pub is_stopped: bool,
+}
+
+pub async fn find_conversation(
+    executor: impl PgExecutor<'_>,
+    dm_channel_id: DmChannelId,
+) -> ApiResult<Option<Conversation>> {
+    Ok(sqlx::query_as!(
+        Conversation,
+        r#"
+        SELECT is_stopped, CASE
+            WHEN EXISTS (
+                SELECT FROM signal_account WHERE lost_at IS NOT NULL
+            )
+            THEN 'This host can''t use your Signal account right now'
+            ELSE refusal
+        END AS refusal
+        FROM signal_conversations
+        WHERE dm_channel_id = $1
+        "#,
+        dm_channel_id.as_uuid(),
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Never send anything to a chat again.
+pub async fn stop_conversation(
+    executor: impl PgExecutor<'_>,
+    chat: &Chat,
+) -> ApiResult<()> {
+    let (contact_aci, group_id) = chat.columns();
+    sqlx::query!(
+        r#"
+        UPDATE signal_conversations SET is_stopped = TRUE
+        WHERE contact_aci = $1 OR group_id = $2
+        "#,
+        contact_aci,
+        group_id,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Name a new message of the person by the first free time from `now` on.
+pub async fn insert_own_message(
+    executor: impl PgExecutor<'_>,
+    dm_channel_id: DmChannelId,
+    message_id: MessageId,
+    now: i64,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO signal_messages (
+            dm_channel_id, author_aci, sent_at, message_id
+        )
+        SELECT $1, aci, time, $2
+        FROM signal_account,
+            generate_series($3::bigint, $3::bigint + 1000) AS time
+        WHERE NOT EXISTS (
+            SELECT FROM signal_messages
+            WHERE dm_channel_id = $1 AND author_aci = aci AND sent_at = time
+        )
+        ORDER BY time
+        LIMIT 1
+        "#,
+        dm_channel_id.as_uuid(),
+        message_id.as_uuid(),
+        now,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Remember when an edit of the person's message was sent.
+pub async fn insert_own_version(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+    sent_at: i64,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO signal_messages (
+            dm_channel_id, author_aci, sent_at, message_id
+        )
+        SELECT dm_channel_id, author_aci, $2, message_id FROM signal_messages
+        WHERE message_id = $1
+        LIMIT 1
+        ON CONFLICT DO NOTHING
+        "#,
+        message_id.as_uuid(),
+        sent_at,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// How Signal names the versions of a message, the latest last. There are none
+/// if Signal doesn't have it.
+pub async fn get_versions(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+) -> ApiResult<Vec<Target>> {
+    Ok(sqlx::query_as!(
+        Target,
+        r#"
+        SELECT author_aci AS author, sent_at FROM signal_messages
+        WHERE message_id = $1
+        ORDER BY sent_at
+        "#,
+        message_id.as_uuid(),
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Remember that this host stores more of a message than Signal has.
+pub async fn set_rewritten(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+) -> ApiResult<()> {
+    sqlx::query!(
+        "UPDATE signal_messages SET is_rewritten = TRUE WHERE message_id = $1",
+        message_id.as_uuid(),
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+pub async fn is_rewritten(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS (
+            SELECT FROM signal_messages WHERE message_id = $1 AND is_rewritten
+        ) AS "is_rewritten!"
+        "#,
+        message_id.as_uuid(),
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+/// Forget how Signal names a message, once it surely wasn't sent, along with
+/// what else was to be sent about it.
+pub async fn forget_message(
+    conn: &mut PgConnection,
+    message_id: MessageId,
+) -> ApiResult<()> {
+    sqlx::query!(
+        "DELETE FROM signal_outbox WHERE message_id = $1",
+        message_id.as_uuid(),
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM signal_messages WHERE message_id = $1",
+        message_id.as_uuid(),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum OutboxKind {
+    Send,
+    Edit,
+    Delete,
+}
+
+/// A change to a message that Signal hasn't been told yet.
+#[derive(Debug)]
+pub struct OutboxItem {
+    /// Also keeps the notice about a failure from being repeated.
+    pub id: MessageIdempotencyKey,
+    pub kind: OutboxKind,
+    pub message_id: MessageId,
+    pub text_channel_id: TextChannelId,
+    pub chat: Chat,
+    /// The text, unless it is a deletion.
+    pub body: Option<String>,
+    pub is_sending: bool,
+    /// Whether it has waited for too long: an hour for a message, which may no
+    /// longer be what the person wants to say, or a day for a change to one,
+    /// which Signal's apps then ignore.
+    pub is_expired: bool,
+    /// After how many seconds messages in the chat disappear.
+    pub expires_in: i32,
+    /// Whether nothing is sent to the chat anymore.
+    pub is_stopped: bool,
+}
+
+pub async fn insert_outbox(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+    kind: OutboxKind,
+    body: Option<&str>,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO signal_outbox (id, message_id, kind, body)
+        VALUES ($1, $2, $3, $4)
+        "#,
+        Uuid::new_v4(),
+        message_id.as_uuid(),
+        kind as _,
+        body,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Whether a message is still in the outbox and can be taken out again.
+pub async fn is_unsent(
+    executor: impl PgExecutor<'_>,
+    message_id: MessageId,
+) -> ApiResult<bool> {
+    // Locked, so that sending it can't start until it is taken out
+    let unsent = sqlx::query_scalar!(
+        r#"
+        SELECT id FROM signal_outbox
+        WHERE message_id = $1 AND kind = 'send' AND NOT is_sending
+        FOR UPDATE
+        "#,
+        message_id.as_uuid(),
+    )
+    .fetch_optional(executor)
+    .await?;
+    Ok(unsent.is_some())
+}
+
+/// The next one to send, or one that has waited for too long before that.
+pub async fn next_in_outbox(pool: &DbPool) -> ApiResult<Option<OutboxItem>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT signal_outbox.id AS "id: MessageIdempotencyKey",
+            signal_outbox.kind AS "kind: OutboxKind",
+            signal_outbox.body,
+            signal_outbox.is_sending,
+            signal_outbox.created_at < now() - CASE signal_outbox.kind
+                WHEN 'send' THEN interval '1 hour'
+                ELSE interval '1 day'
+            END AS "is_expired!",
+            messages.id AS "message_id: MessageId",
+            messages.text_channel_id AS "text_channel_id: TextChannelId",
+            signal_conversations.contact_aci,
+            signal_conversations.group_id,
+            signal_conversations.expires_in,
+            signal_conversations.is_stopped
+        FROM signal_outbox
+        JOIN messages ON messages.id = signal_outbox.message_id
+        JOIN dm_channels
+            ON dm_channels.text_channel_id = messages.text_channel_id
+        JOIN signal_conversations
+            ON signal_conversations.dm_channel_id = dm_channels.id
+        ORDER BY "is_expired!" DESC, signal_outbox.position
+        LIMIT 1
+        "#
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|row| {
+        Some(OutboxItem {
+            id: row.id,
+            kind: row.kind,
+            message_id: row.message_id,
+            text_channel_id: row.text_channel_id,
+            chat: Chat::from_columns(row.contact_aci, row.group_id)?,
+            body: row.body,
+            is_sending: row.is_sending,
+            is_expired: row.is_expired,
+            expires_in: row.expires_in,
+            is_stopped: row.is_stopped,
+        })
+    }))
+}
+
+/// Returns whether that changed something, so not if it is gone.
+pub async fn set_sending(
+    pool: &DbPool,
+    id: MessageIdempotencyKey,
+    is_sending: bool,
+) -> ApiResult<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE signal_outbox SET is_sending = $2
+        WHERE id = $1 AND is_sending <> $2
+        "#,
+        id.as_uuid(),
+        is_sending,
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn delete_from_outbox(
+    executor: impl PgExecutor<'_>,
+    id: MessageIdempotencyKey,
+) -> ApiResult<()> {
+    sqlx::query!("DELETE FROM signal_outbox WHERE id = $1", id.as_uuid())
+        .execute(executor)
+        .await?;
+    Ok(())
 }

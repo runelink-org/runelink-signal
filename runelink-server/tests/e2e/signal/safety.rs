@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+use runelink_types::{
+    ClientWsRequest, DmChannel, Message, MessageUpdate, NewMessage,
+    TextChannelOwner,
+};
 use serde_json::{Value, json};
 use tokio::time;
 
@@ -191,8 +195,11 @@ async fn signal_events_that_make_no_sense_are_skipped() {
     setup.signal.say("ben", "After").await;
     let ben = setup.chat("Ben Sample").await;
     setup.wait_for_texts(&ben, &["After"]).await;
-    let chats = setup.me.dm_channels().await;
-    assert_eq!(chats.len(), 3, "{chats:?}");
+    let notices = setup.chat("Signal").await;
+    let notice = "Something from Signal couldn't be added here. Open Signal \
+                  on your phone to see it.";
+    setup.wait_for_texts(&notices, &[notice]).await;
+    assert_eq!(setup.me.dm_channels().await.len(), 4);
 }
 
 /// Someone joins, writes, and leaves before this host asks who is there.
@@ -359,4 +366,302 @@ async fn signal_texts_are_not_markdown() {
     let text = "> [Original message not found]\n\
                 > \\|\\|Ben\\|\\|: I owe \\*Cara\\* money\n\nSee?";
     setup.wait_for_texts(&cara, &[text]).await;
+}
+
+impl Setup {
+    async fn is_reply_refused(&self, to: &Message, text: &str) -> bool {
+        let request = ClientWsRequest::MessagesCreate {
+            text_channel_ref: to.text_channel_ref(),
+            new_message: NewMessage {
+                reply_to: Some(to.id),
+                ..self.new_message(text)
+            },
+            mark_read: false,
+        };
+        self.me.request(request).await.is_err()
+    }
+
+    /// Whether changing a message's text is refused.
+    async fn is_edit_refused(&self, message: &Message, text: &str) -> bool {
+        let request = ClientWsRequest::MessagesUpdate {
+            message_ref: message.to_ref(),
+            message_update: MessageUpdate {
+                body: Some(text.into()),
+                metadata: None,
+                attachments: None,
+                expected_updated_at: message.updated_at,
+            },
+        };
+        self.me.request(request).await.is_err()
+    }
+
+    /// What the host says about a message.
+    async fn notice(&self, message: &Message) -> String {
+        wait_for("a notice", async || {
+            let channel = message.text_channel_ref();
+            let messages = self.me.messages(&channel).await;
+            let notice = messages
+                .into_iter()
+                .find(|notice| notice.reply_to == Some(message.id))?;
+            assert_eq!(notice.author.unwrap().name, "signal");
+            notice.content.body().map(String::from)
+        })
+        .await
+    }
+}
+
+/// What this host stores of a message has the names that only the person uses.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_replies_keep_names_private() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    let climbing = setup.chat("Climbing").await;
+    signal
+        .act(json!({
+            "action": "name_contact", "who": "cara", "name": "Annoying Cara",
+        }))
+        .await;
+    wait_for("the name", async || {
+        let roster = setup.roster(&climbing).await;
+        roster
+            .iter()
+            .any(|(name, _)| name == "Annoying Cara")
+            .then_some(())
+    })
+    .await;
+    signal
+        .act(json!({
+            "action": "say", "from": "ben", "to": "Climbing",
+            "text": "Ask @", "mention": "cara",
+        }))
+        .await;
+    let ask = setup
+        .wait_for_message(&climbing, "Ask @Annoying Cara")
+        .await;
+    let reply = setup.reply(&ask, "Will do").await;
+    let sent = signal.wait_for_message("Will do").await;
+    assert_eq!(sent["quotes"], "");
+
+    // Nor does Signal hear of what only Runelink has
+    let request = ClientWsRequest::MessagesUpdate {
+        message_ref: reply.to_ref(),
+        message_update: MessageUpdate {
+            body: None,
+            metadata: Some(serde_json::from_value(json!({ "a": 1 })).ok()),
+            attachments: None,
+            expected_updated_at: reply.updated_at,
+        },
+    };
+    setup.me.request(request).await.unwrap();
+    setup.send(&climbing, "Done").await;
+    let _ = signal.wait_for_message("Done").await;
+    let sent = signal.wait_for_message("Will do").await;
+    assert_eq!(sent["sent_at"].as_array().unwrap().len(), 1);
+
+    // Editing what the phone sent would send what was added to it
+    for (action, text) in [
+        (
+            json!({ "text": "Tell @", "mention": "cara" }),
+            "Tell @Annoying Cara",
+        ),
+        (
+            json!({ "text": "Look", "attach": ["image/jpeg"] }),
+            "Look\n[Photo: open Signal to view it]",
+        ),
+        (json!({ "text": "Plain" }), "Plain"),
+    ] {
+        let mut say =
+            json!({ "action": "say", "from": "me", "to": "Climbing" });
+        say.as_object_mut()
+            .unwrap()
+            .extend(action.as_object().unwrap().clone());
+        signal.act(say).await;
+        let message = setup.wait_for_message(&climbing, text).await;
+        let is_refused = setup.is_edit_refused(&message, "Changed").await;
+        assert_eq!(is_refused, text != "Plain", "{text}");
+    }
+
+    // Files would be lost without a word
+    let channel = climbing.text_channel_ref();
+    let file = setup.me.upload(&channel, "A secret").await;
+    setup
+        .me
+        .send_attachments(&channel, vec![file.id])
+        .await
+        .unwrap_err();
+}
+
+/// signal-cli writes to whoever has a contact's number once their account is
+/// gone, and only says so afterwards.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_messages_to_strangers_stop() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    signal
+        .act(json!({
+            "action": "take_number", "who": "ben", "stranger": "zed",
+            "name": "Zed",
+        }))
+        .await;
+    // Whoever is gone from a group isn't told of each time
+    let climbing = setup.chat("Climbing").await;
+    setup.send(&climbing, "Hi all").await;
+    let first = setup.send(&ben, "First").await;
+    let notice = setup.notice(&first).await;
+    assert_eq!(setup.texts(&climbing).await, ["Hi all"]);
+    assert!(
+        notice.contains("may have gone to another Signal account"),
+        "{notice}"
+    );
+    wait_for("the refusal", async || {
+        setup.is_refused(&ben).await.then_some(())
+    })
+    .await;
+
+    // Nothing is sent to someone who is blocked either
+    signal.say("cara", "Hi").await;
+    let cara = setup.chat("Cara Mock").await;
+    assert!(!setup.is_refused(&cara).await);
+    signal
+        .act(json!({ "action": "block", "who": "cara" }))
+        .await;
+    wait_for("the refusal", async || {
+        setup.is_refused(&cara).await.then_some(())
+    })
+    .await;
+}
+
+/// Whatever is refused here would only change what the person sees.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_chats_show_what_signal_shows() {
+    let setup = Setup::new().await;
+    let club = setup.chat("Book club").await;
+    // The phone sent this days before it arrived, so Signal keeps it
+    let group = setup.group_id("Book club").await;
+    let sent = json!({
+        "timestamp": now() - 2 * 24 * 60 * 60 * 1000,
+        "message": "Old",
+        "groupInfo": { "groupId": group, "type": "DELIVER" },
+    });
+    setup
+        .deliver("me", json!({ "syncMessage": { "sentMessage": sent } }))
+        .await;
+    let old = setup.wait_for_message(&club, "Old").await;
+    let message_ref = old.to_ref();
+    let delete = ClientWsRequest::MessagesDelete { message_ref };
+    setup.me.request(delete).await.unwrap_err();
+
+    // Signal has no names or times that a group's admin chooses
+    let owner = TextChannelOwner::DmChannel(club.id);
+    let profile = setup.me.create_profile(&club.host, owner, "Dana").await;
+    let profile = profile.unwrap().profile.id;
+    let channel = club.text_channel_ref();
+    for (profile, time) in [(Some(profile), None), (None, Some(old.created_at))]
+    {
+        setup.me.send_as(&channel, profile, time).await.unwrap_err();
+    }
+    setup.me.send_as(&channel, None, None).await.unwrap();
+}
+
+/// What waited for hours isn't sent by surprise.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_messages_dont_wait_for_long() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    let sent = setup.send(&ben, "Breakfast?").await;
+    signal.wait_for_message("Breakfast?").await;
+    signal.fault("offline").await;
+    signal.fault("crash").await;
+    time::sleep(Duration::from_secs(5)).await;
+    setup.edit(&sent, "Brunch?").await;
+    let late = setup.send(&ben, "Lunch now?").await;
+    setup
+        .adapter
+        .execute(
+            "UPDATE signal_outbox SET created_at = now() - CASE kind
+                WHEN 'send' THEN interval '2 hours'
+                ELSE interval '25 hours'
+            END",
+        )
+        .await;
+    setup.send(&ben, "Dinner?").await;
+    let notice = setup.notice(&late).await;
+    assert!(notice.contains("waited for over an hour"), "{notice}");
+    let notice = setup.notice(&sent).await;
+    assert!(notice.contains("waited for over a day"), "{notice}");
+    signal.fault("online").await;
+    signal.wait_for_message("Dinner?").await;
+    for text in ["Lunch now?", "Brunch?"] {
+        assert_eq!(signal.messages(text).await.len(), 0);
+    }
+}
+
+/// Nothing goes to or comes from someone whose safety number changed until the
+/// person confirms that it is them.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_waits_for_safety_numbers() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    let change = async |who: &str| {
+        signal
+            .act(json!({ "action": "change_safety_number", "who": who }))
+            .await;
+    };
+    let warnings = async |chat: &DmChannel, count: usize| {
+        wait_for("the warnings", async || {
+            let messages = setup.me.messages(&chat.text_channel_ref()).await;
+            let warnings = messages.into_iter().filter(|message| {
+                message.content.body().is_some_and(|body| {
+                    body.starts_with("Your safety number with")
+                })
+            });
+            // The latest first
+            let warnings = warnings.collect::<Vec<_>>();
+            (warnings.len() == count).then_some(warnings)
+        })
+        .await
+    };
+
+    change("ben").await;
+    let secret = setup.send(&ben, "Secret").await;
+    let notice = setup.notice(&secret).await;
+    assert!(notice.contains("their safety number changed"), "{notice}");
+    warnings(&ben, 1).await;
+    change("ben").await;
+    signal.say("ben", "New phone").await;
+    let warnings_to_ben = warnings(&ben, 2).await;
+    let [latest, first] = warnings_to_ben.as_slice() else {
+        panic!("there are two warnings");
+    };
+    assert!(setup.is_reply_refused(latest, "ok").await);
+    assert!(setup.is_reply_refused(first, "trust").await);
+    let texts = setup.texts(&ben).await;
+    assert!(!texts.contains(&"New phone".into()), "{texts:?}");
+
+    setup.reply(latest, "Trust").await;
+    setup.wait_for_message(&ben, "New phone").await;
+    setup.send(&ben, "There you are").await;
+    signal.wait_for_message("There you are").await;
+    for unsent in ["Secret", "Trust"] {
+        assert_eq!(signal.messages(unsent).await.len(), 0);
+    }
+
+    // Others in a group still get what one of them doesn't
+    change("cara").await;
+    let climbing = setup.chat("Climbing").await;
+    setup.send(&climbing, "Hi all").await;
+    signal.wait_for_message("Hi all").await;
+    let cara = setup.chat("Cara Mock").await;
+    warnings(&cara, 1).await;
 }

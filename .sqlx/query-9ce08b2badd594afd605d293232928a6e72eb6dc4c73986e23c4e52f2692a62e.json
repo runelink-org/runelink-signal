@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE signal_account\n        SET notices_dm_channel_id = coalesce(notices_dm_channel_id, $1)\n        RETURNING notices_dm_channel_id AS \"id!: DmChannelId\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: DmChannelId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signal_account",
+            "name": "notices_dm_channel_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "9ce08b2badd594afd605d293232928a6e72eb6dc4c73986e23c4e52f2692a62e"
+}

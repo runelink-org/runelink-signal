@@ -71,7 +71,7 @@ pub(super) async fn sync(
         let user = users.get(&user_name(*contact));
         if (user.is_some() || wanted.contains(contact)) && *contact != aci {
             let name = display_name(*contact, names.get(contact).copied());
-            sync_user(state, *contact, name, user).await?;
+            sync_user(state, user_name(*contact), name, user).await?;
         }
     }
     for contact in &contacts {
@@ -79,7 +79,7 @@ pub(super) async fn sync(
             queries::signal::update_conversation(
                 &state.db_pool,
                 *id,
-                None,
+                contact_refusal(contact),
                 contact.expires_in,
             )
             .await?;
@@ -142,17 +142,17 @@ pub(super) fn user_ref(state: &AppState, aci: Aci) -> UserRef {
     UserRef::new(user_name(aci), state.config.public_host().clone())
 }
 
-/// Create a contact's user, or give it their current name.
-async fn sync_user(
+/// Create one of this host's users, or give it its current name.
+pub(super) async fn sync_user(
     state: &AppState,
-    aci: Aci,
+    name: String,
     display_name: String,
     user: Option<&User>,
 ) -> Result<()> {
     match user {
         None => {
             let new_user = NewUser {
-                name: user_name(aci),
+                name,
                 host: state.config.public_host().clone(),
                 display_name: Some(display_name),
                 role: UserRole::User,
@@ -226,7 +226,7 @@ pub(super) async fn create_user(
         let contacts = signal.cli.contacts(aci).await?;
         display_name(contact, contacts.iter().find(|it| it.aci == contact))
     };
-    sync_user(state, contact, name, None).await
+    sync_user(state, user_name(contact), name, None).await
 }
 
 /// The DM channel of a chat, if this host has one.
@@ -286,28 +286,55 @@ async fn create_one_to_one(
     contact: Aci,
 ) -> Result<DmChannel> {
     create_user(state, signal, aci, contact).await?;
-    let user_refs = [signal.config.user.clone(), user_ref(state, contact)];
+    let chat = Chat::Contact(contact);
+    let id =
+        queries::signal::upsert_conversation(&state.db_pool, &chat).await?;
+    let user_ref = user_ref(state, contact);
+    let dm_channel = get_or_create(state, signal, id, user_ref).await?;
+    let contacts = signal.cli.contacts(aci).await?;
+    let known = contacts.iter().find(|known| known.aci == contact);
+    queries::signal::update_conversation(
+        &state.db_pool,
+        id,
+        known.and_then(contact_refusal),
+        known.map_or(0, |known| known.expires_in),
+    )
+    .await?;
+    Ok(dm_channel)
+}
+
+/// The DM channel in which the person talks to one of this host's users,
+/// created now unless it exists.
+pub(super) async fn get_or_create(
+    state: &AppState,
+    signal: &Signal,
+    id: DmChannelId,
+    user_ref: UserRef,
+) -> Result<DmChannel> {
+    let pool = &*state.db_pool;
+    let host = state.config.public_host();
+    match queries::dm_channels::get_by_id(pool, host, id).await {
+        Err(ApiError::NotFound) => {}
+        dm_channel => return Ok(dm_channel?),
+    }
+    let user_refs = [signal.config.user.clone(), user_ref];
     let members = user_refs
         .iter()
         .map(|user_ref| (user_ref.clone(), DmChannelRole::Member))
         .collect();
-    let chat = Chat::Contact(contact);
-    let id =
-        queries::signal::upsert_conversation(&state.db_pool, &chat).await?;
-    let dm_channel = ops::dm_channels::create_with_members(
-        state,
-        None,
-        id,
-        DmChannelContent::OneToOne { user_refs },
-        members,
+    let content = DmChannelContent::OneToOne { user_refs };
+    Ok(
+        ops::dm_channels::create_with_members(
+            state, None, id, content, members,
+        )
+        .await?,
     )
-    .await?;
-    let contacts = signal.cli.contacts(aci).await?;
-    let known = contacts.iter().find(|known| known.aci == contact);
-    let expires_in = known.map_or(0, |known| known.expires_in);
-    queries::signal::update_conversation(&state.db_pool, id, None, expires_in)
-        .await?;
-    Ok(dm_channel)
+}
+
+fn contact_refusal(contact: &Contact) -> Option<&'static str> {
+    contact
+        .is_blocked
+        .then_some("You blocked this contact in Signal")
 }
 
 async fn sync_group(

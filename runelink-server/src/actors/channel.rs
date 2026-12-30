@@ -23,8 +23,8 @@ use super::{
 use crate::{
     auth::Authorization,
     error::{ApiError, ApiResult},
-    queries,
-    signal::Import,
+    queries::{self, signal::OutboxKind},
+    signal::{self, Import},
 };
 
 #[derive(Debug)]
@@ -53,6 +53,22 @@ pub(super) enum MessageOp {
 pub(super) enum ChannelOutput {
     Message(Message),
     Reactions(MessageReactions),
+}
+
+impl MessageOp {
+    /// What a host for a Signal account has to tell Signal about this.
+    fn outbox_kind(&self) -> Option<OutboxKind> {
+        match self {
+            Self::Create(_) => Some(OutboxKind::Send),
+            Self::Update { update, .. } => {
+                let changes_text =
+                    update.body.is_some() || update.attachments.is_some();
+                changes_text.then_some(OutboxKind::Edit)
+            }
+            Self::Delete(_) => Some(OutboxKind::Delete),
+            Self::Import(..) => None,
+        }
+    }
 }
 
 pub(super) fn spawn(
@@ -220,12 +236,18 @@ async fn execute(
     let is_forum = state.forum_text_channels.contains(&text_channel_id);
     let reopens = matches!(op, MessageOp::Create(_))
         && state.archived_text_channels.contains(&text_channel_id);
+    let outbox = match (&ctx.config.signal, owner) {
+        (Some(signal), TextChannelOwner::DmChannel(id)) if !auth.is_host() => {
+            op.outbox_kind().map(|kind| (signal, id, kind))
+        }
+        _ => None,
+    };
     // The most common operation, with a single write, needs no transaction
     let is_single_write = matches!(
         &op,
         MessageOp::Create(message) if message.attachments.is_empty()
     );
-    if is_single_write && !reopens && !is_forum {
+    if is_single_write && !reopens && !is_forum && outbox.is_none() {
         let mut conn = ctx.db_pool.acquire().await?;
         check_auth(ctx, owner, state, &auth, &mut conn).await?;
         if let MessageOp::Create(message) = &op {
@@ -264,7 +286,15 @@ async fn execute(
     let now = clock.next(&mut tx, text_channel_id).await?;
     let is_delete = matches!(op, MessageOp::Delete(_));
     let mut message = apply(&mut tx, host, text_channel_id, op, now).await?;
+    if let Some((_, dm_channel_id, kind)) = outbox
+        && message.updated_at == now
+    {
+        signal::record(&mut tx, dm_channel_id, kind, &message).await?;
+    }
     tx.commit().await?;
+    if let Some((signal, ..)) = outbox {
+        signal.outbox.notify_one();
+    }
     // Deleting again keeps the first deletion, which clients have, so they
     // don't count it twice
     let changed = !is_delete

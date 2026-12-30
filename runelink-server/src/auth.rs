@@ -345,6 +345,11 @@ impl Authorization {
         }
     }
 
+    /// Whether the host itself makes the change.
+    pub fn is_host(&self) -> bool {
+        self.principal.is_none() && self.user_ref.is_none()
+    }
+
     /// A user's request with no principal, for tests of what actors check.
     #[cfg(test)]
     pub fn for_test_user(user_ref: UserRef, requirement: Requirement) -> Self {

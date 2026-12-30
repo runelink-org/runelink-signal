@@ -42,17 +42,23 @@ const CUT_OFF: &str = "\n[Cut off: open Signal to read all of it]";
 pub struct Import {
     /// How Signal names the message from now on.
     keys: Vec<MessageKey>,
+    /// Whether it is stored with more than Signal has.
+    is_rewritten: bool,
     expires_at: Option<OffsetDateTime>,
 }
 
 impl Import {
-    fn new(keys: Vec<MessageKey>, message: &Message) -> Self {
+    fn new(keys: Vec<MessageKey>, message: &Message, body: &str) -> Self {
         // Counted from arrival, since when it was read isn't known
         let expires_at = (message.expires_in > 0).then(|| {
             OffsetDateTime::now_utc()
                 + Duration::seconds(message.expires_in.into())
         });
-        Self { keys, expires_at }
+        Self {
+            keys,
+            is_rewritten: body != message.text.body,
+            expires_at,
+        }
     }
 
     pub async fn store(
@@ -63,6 +69,9 @@ impl Import {
         for key in &self.keys {
             queries::signal::insert_message(&mut *conn, *key, Some(message_id))
                 .await?;
+        }
+        if self.is_rewritten {
+            queries::signal::set_rewritten(&mut *conn, message_id).await?;
         }
         if let Some(expires_at) = self.expires_at {
             queries::signal::insert_expiration(conn, message_id, expires_at)
@@ -242,10 +251,10 @@ async fn create(
     if message.author != aci {
         conversations::create_user(state, signal, aci, message.author).await?;
     }
-    let import = Import::new(keys, &message);
-    let expires = import.expires_at.is_some();
     let (reply_to, body) =
         content(state, signal, aci, dm_channel, &message).await?;
+    let import = Import::new(keys, &message, &body);
+    let expires = import.expires_at.is_some();
     let sent_at = i128::from(message.sent_at.max(0)) * 1_000_000;
     let now = OffsetDateTime::now_utc();
     // Not past now, as other people's clocks aren't trusted
@@ -312,7 +321,7 @@ async fn update(
                 dm_channel.text_channel_id,
                 message_id,
                 update,
-                Import::new(vec![key], &message),
+                Import::new(vec![key], &message, &body),
             )
             .await;
         match edited {
@@ -376,6 +385,16 @@ async fn content(
         body = format!("{quoted}\n{body}");
     }
     Ok((reply_to, shorten(body, MAX_BODY_CHARS, CUT_OFF)))
+}
+
+pub(super) async fn name(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    person: Aci,
+) -> Result<String> {
+    let mut names = names(state, signal, aci, vec![person]).await?;
+    Ok(names.remove(&person).unwrap_or_else(|| "someone".into()))
 }
 
 async fn names(

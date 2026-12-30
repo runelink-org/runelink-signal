@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT aci FROM signal_account",
+  "query": "\n        SELECT aci, lost_at IS NOT NULL AS \"is_lost!\" FROM signal_account\n        ",
   "describe": {
     "columns": [
       {
@@ -13,14 +13,21 @@
             "name": "aci"
           }
         }
+      },
+      {
+        "ordinal": 1,
+        "name": "is_lost!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": []
     },
     "nullable": [
-      false
+      false,
+      null
     ]
   },
-  "hash": "ac783e4698b39f12e815822b02e1db3e2941c93a7e98abc4250de0d1516134d4"
+  "hash": "8ef783b13bb3f53acc0391491a515d97d0254d8e077fbb6ed27bc838f181f492"
 }
