@@ -6,13 +6,14 @@ use std::collections::{HashMap, HashSet};
 use runelink_types::{
     UserRef,
     dm_channel::{
-        DmChannelContent, DmChannelId, DmChannelRole, DmChannelUpdate,
+        DmChannel, DmChannelContent, DmChannelId, DmChannelRole,
+        DmChannelUpdate,
     },
     user::{NewUser, User, UserRole, UserUpdate},
 };
 
 use super::{
-    Aci, Error, Result, Signal,
+    Aci, Result, Signal,
     cli::{Contact, Group},
     shorten,
 };
@@ -38,12 +39,11 @@ pub(super) async fn sync(
     aci: Aci,
 ) -> Result<()> {
     if !is_same_person(state, signal).await? {
-        signal.cli.stop();
         return Ok(());
     }
     let contacts = signal.cli.contacts(aci).await?;
     let groups = signal.cli.groups(aci).await?;
-    let known = queries::signal::get_groups(&state.db_pool).await?;
+    let known = queries::signal::get_conversations(&state.db_pool).await?;
     let in_groups = groups
         .iter()
         .flat_map(|group| group.members.iter().map(|member| member.aci))
@@ -70,25 +70,34 @@ pub(super) async fn sync(
     for contact in names.keys().chain(&wanted).collect::<HashSet<_>>() {
         let user = users.get(&user_name(*contact));
         if (user.is_some() || wanted.contains(contact)) && *contact != aci {
-            let known = names.get(contact).copied();
-            sync_user(state, *contact, known, user).await?;
+            let name = display_name(*contact, names.get(contact).copied());
+            sync_user(state, *contact, name, user).await?;
         }
     }
+    for contact in &contacts {
+        if let Some(id) = known.get(&Chat::Contact(contact.aci)) {
+            queries::signal::update_conversation(
+                &state.db_pool,
+                *id,
+                None,
+                contact.expires_in,
+            )
+            .await?;
+        }
+    }
+    // One that fails doesn't hold up the others
+    let mut failure = None;
     for group in &groups {
-        let result = sync_group(state, signal, aci, group, &known).await;
-        match result {
-            Ok(()) => {}
-            // One that this host can't have, such as with too many members
-            Err(Error::Host(ApiError::BadRequest(reason))) => {
-                log::error!("Skipping a Signal group: {reason}");
-            }
-            Err(error) => return Err(error),
+        if let Err(error) = sync_group(state, signal, aci, group, &known).await
+        {
+            failure = failure.or(Some(error));
         }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
-/// Whether the person still has the account that this host was linked for.
+/// Whether the person still has the account that this host was linked for,
+/// which otherwise stops using Signal.
 /// Someone else can register their name once they deleted it, and must not get
 /// into their chats.
 async fn is_same_person(state: &AppState, signal: &Signal) -> Result<bool> {
@@ -114,6 +123,7 @@ async fn is_same_person(state: &AppState, signal: &Signal) -> Result<bool> {
          that this host was linked for. To use it with this one, start over \
          with a new database and data_dir."
     );
+    signal.cli.stop();
     // Which removes the earlier account from its chats
     state
         .actors
@@ -136,10 +146,9 @@ pub(super) fn user_ref(state: &AppState, aci: Aci) -> UserRef {
 async fn sync_user(
     state: &AppState,
     aci: Aci,
-    contact: Option<&Contact>,
+    display_name: String,
     user: Option<&User>,
 ) -> Result<()> {
-    let display_name = display_name(aci, contact);
     match user {
         None => {
             let new_user = NewUser {
@@ -192,14 +201,119 @@ fn display_name(aci: Aci, contact: Option<&Contact>) -> String {
     }
 }
 
+/// Create a contact's user if this host doesn't have them yet, such as when
+/// they already left the group again that they wrote in.
+pub(super) async fn create_user(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    contact: Aci,
+) -> Result<()> {
+    let user_ref = user_ref(state, contact);
+    match queries::users::get_by_ref(&*state.db_pool, user_ref).await {
+        Ok(_) => return Ok(()),
+        Err(ApiError::NotFound) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let name = if contact == aci {
+        "Note to Self".into()
+    } else {
+        let contacts = signal.cli.contacts(aci).await?;
+        display_name(contact, contacts.iter().find(|it| it.aci == contact))
+    };
+    sync_user(state, contact, name, None).await
+}
+
+/// The DM channel of a chat, if this host has one.
+pub(super) async fn find(
+    state: &AppState,
+    chat: &Chat,
+) -> Result<Option<DmChannel>> {
+    let pool = &state.db_pool;
+    let known = queries::signal::get_conversations(pool).await?;
+    let Some(id) = known.get(chat) else {
+        return Ok(None);
+    };
+    let host = state.config.public_host();
+    let dm_channel =
+        queries::dm_channels::get_by_id(&**pool, host, *id).await?;
+    Ok(Some(dm_channel))
+}
+
+/// The DM channel of a chat, created now if it is a new one. There is none for
+/// a group that the person isn't in.
+pub(super) async fn get(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    chat: &Chat,
+) -> Result<Option<DmChannel>> {
+    if let Some(dm_channel) = find(state, chat).await? {
+        return Ok(Some(dm_channel));
+    }
+    match chat {
+        Chat::Contact(contact) => {
+            if !is_same_person(state, signal).await? {
+                return Ok(None);
+            }
+            create_one_to_one(state, signal, aci, *contact)
+                .await
+                .map(Some)
+        }
+        // A new one
+        Chat::Group(_) => {
+            let synced = sync(state, signal, aci).await;
+            let dm_channel = find(state, chat).await?;
+            if dm_channel.is_none() {
+                // Another group may have failed instead
+                synced?;
+                log::warn!("Skipping something from an unknown Signal group");
+            }
+            Ok(dm_channel)
+        }
+    }
+}
+
+async fn create_one_to_one(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    contact: Aci,
+) -> Result<DmChannel> {
+    create_user(state, signal, aci, contact).await?;
+    let user_refs = [signal.config.user.clone(), user_ref(state, contact)];
+    let members = user_refs
+        .iter()
+        .map(|user_ref| (user_ref.clone(), DmChannelRole::Member))
+        .collect();
+    let chat = Chat::Contact(contact);
+    let id =
+        queries::signal::upsert_conversation(&state.db_pool, &chat).await?;
+    let dm_channel = ops::dm_channels::create_with_members(
+        state,
+        None,
+        id,
+        DmChannelContent::OneToOne { user_refs },
+        members,
+    )
+    .await?;
+    let contacts = signal.cli.contacts(aci).await?;
+    let known = contacts.iter().find(|known| known.aci == contact);
+    let expires_in = known.map_or(0, |known| known.expires_in);
+    queries::signal::update_conversation(&state.db_pool, id, None, expires_in)
+        .await?;
+    Ok(dm_channel)
+}
+
 async fn sync_group(
     state: &AppState,
     signal: &Signal,
     aci: Aci,
     group: &Group,
-    known: &HashMap<String, DmChannelId>,
+    known: &HashMap<Chat, DmChannelId>,
 ) -> Result<()> {
-    let known = known.get(&group.id).copied();
+    let chat = Chat::Group(group.id.clone());
+    let known = known.get(&chat).copied();
     // It has no members while signal-cli can't load its details
     if known.is_none() && !group.is_member || group.members.is_empty() {
         return Ok(());
@@ -227,13 +341,22 @@ async fn sync_group(
     let title = title(&group.title);
     let dm_channel_id = match known {
         Some(dm_channel_id) => {
-            ops::dm_channels::set_members(state, dm_channel_id, members)
-                .await?;
+            let changed =
+                ops::dm_channels::set_members(state, dm_channel_id, members);
+            match changed.await {
+                Err(ApiError::BadRequest(reason)) => {
+                    log::error!("Keeping a Signal group's members: {reason}");
+                }
+                changed => changed?,
+            }
             update_title(state, dm_channel_id, title).await?;
             dm_channel_id
         }
+        None if members.len() > state.config.max_group_dm_members => {
+            log::error!("Skipping a Signal group with too many members");
+            return Ok(());
+        }
         None => {
-            let chat = Chat::Group(group.id.clone());
             let dm_channel_id =
                 queries::signal::upsert_conversation(&state.db_pool, &chat)
                     .await?;

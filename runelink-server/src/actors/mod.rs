@@ -75,6 +75,7 @@ use crate::{
     db::{self, DbPool},
     error::{ApiError, ApiResult},
     queries,
+    signal::Import,
     ws::{ClientWsManager, FederationWsManager},
 };
 
@@ -1150,7 +1151,36 @@ impl Actors {
         auth: Authorization,
     ) -> ApiResult<Message> {
         let mailbox = self.channel(text_channel_id).await?;
-        send(mailbox, ChannelOp::Create(new_message), auth).await
+        send(mailbox, ChannelOp::Create(new_message, None), auth).await
+    }
+
+    /// Store a message that was sent in Signal.
+    pub async fn import_message(
+        &self,
+        text_channel_id: TextChannelId,
+        new_message: NewMessage,
+        import: Import,
+    ) -> ApiResult<Message> {
+        let mailbox = self.channel(text_channel_id).await?;
+        let op = ChannelOp::Create(new_message, Some(import));
+        send(mailbox, op, Authorization::host()).await
+    }
+
+    /// Apply an edit that was made in Signal.
+    pub async fn import_edit(
+        &self,
+        text_channel_id: TextChannelId,
+        message_id: MessageId,
+        update: MessageUpdate,
+        import: Import,
+    ) -> ApiResult<Message> {
+        let mailbox = self.channel(text_channel_id).await?;
+        let op = ChannelOp::Update {
+            message_id,
+            update,
+            import: Some(import),
+        };
+        send(mailbox, op, Authorization::host()).await
     }
 
     pub async fn update_message(
@@ -1161,7 +1191,11 @@ impl Actors {
         auth: Authorization,
     ) -> ApiResult<Message> {
         let mailbox = self.channel(text_channel_id).await?;
-        let op = ChannelOp::Update { message_id, update };
+        let op = ChannelOp::Update {
+            message_id,
+            update,
+            import: None,
+        };
         send(mailbox, op, auth).await
     }
 
@@ -3156,7 +3190,7 @@ mod tests {
             let (reply, result) = oneshot::channel();
             old_channel
                 .try_send(Envelope {
-                    op: ChannelOp::Create(f.message(body.into())),
+                    op: ChannelOp::Create(f.message(body.into()), None),
                     auth: Authorization::host(),
                     reply,
                 })

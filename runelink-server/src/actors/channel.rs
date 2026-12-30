@@ -20,14 +20,18 @@ use crate::{
     auth::Authorization,
     error::{ApiError, ApiResult},
     queries,
+    signal::Import,
 };
 
 #[derive(Debug)]
 pub(super) enum ChannelOp {
-    Create(NewMessage),
+    /// With an [`Import`] if it was sent in Signal.
+    Create(NewMessage, Option<Import>),
     Update {
         message_id: MessageId,
         update: MessageUpdate,
+        /// Set if the edit was made in Signal.
+        import: Option<Import>,
     },
     Delete(MessageId),
 }
@@ -50,7 +54,7 @@ pub(super) fn spawn(
             // A message that reopens its archived thread runs alone, as an
             // owner operation does, so that nothing changes the thread, such
             // as its starter message, before clients hear about it.
-            let reopens = matches!(op, ChannelOp::Create(_))
+            let reopens = matches!(op, ChannelOp::Create(..))
                 && state.archived_text_channels.contains(&text_channel_id);
             if reopens {
                 // Refused before taking the write lock, which holds up the
@@ -146,22 +150,28 @@ async fn execute(
     text_channel_id: TextChannelId,
     state: &OwnerState,
     clock: &mut Clock,
-    op: ChannelOp,
+    mut op: ChannelOp,
     auth: Authorization,
 ) -> ApiResult<(Message, Vec<Update>)> {
     let host = ctx.config.public_host();
     let is_forum = state.forum_text_channels.contains(&text_channel_id);
-    let reopens = matches!(op, ChannelOp::Create(_))
+    let import = match &mut op {
+        ChannelOp::Create(_, import) | ChannelOp::Update { import, .. } => {
+            import.take()
+        }
+        ChannelOp::Delete(_) => None,
+    };
+    let reopens = matches!(op, ChannelOp::Create(..))
         && state.archived_text_channels.contains(&text_channel_id);
     // The most common operation, with a single write, needs no transaction
     let is_single_write = matches!(
         &op,
-        ChannelOp::Create(message) if message.attachments.is_empty()
+        ChannelOp::Create(message, _) if message.attachments.is_empty()
     );
-    if is_single_write && !reopens && !is_forum {
+    if is_single_write && !reopens && !is_forum && import.is_none() {
         let mut conn = ctx.db_pool.acquire().await?;
         check_auth(ctx, owner, state, &auth, &mut conn).await?;
-        if let ChannelOp::Create(message) = &op {
+        if let ChannelOp::Create(message, _) = &op {
             check_displayed(&mut conn, owner, state, message).await?;
         }
         let now = clock.next(&mut conn, text_channel_id).await?;
@@ -170,7 +180,9 @@ async fn execute(
         return Ok((message, vec![update]));
     }
     let mut tx = begin_checked(ctx, owner, state, &auth).await?;
-    if let ChannelOp::Create(message) = &op {
+    if let ChannelOp::Create(message, _) = &op
+        && import.is_none()
+    {
         check_displayed(&mut tx, owner, state, message).await?;
     }
     let mut updates = Vec::new();
@@ -185,7 +197,7 @@ async fn execute(
         updates.push(thread_upserted(thread));
     }
     if is_forum {
-        if matches!(op, ChannelOp::Create(_)) {
+        if matches!(op, ChannelOp::Create(..)) {
             return Err(ApiError::BadRequest(
                 "Messages can't be sent in a forum, so start a post instead"
                     .into(),
@@ -197,6 +209,9 @@ async fn execute(
     let now = clock.next(&mut tx, text_channel_id).await?;
     let is_delete = matches!(op, ChannelOp::Delete(_));
     let mut message = apply(&mut tx, host, text_channel_id, op, now).await?;
+    if let Some(import) = &import {
+        import.store(&mut tx, message.id).await?;
+    }
     tx.commit().await?;
     // Deleting again keeps the first deletion, which clients have, so they
     // don't count it twice
@@ -227,7 +242,7 @@ async fn apply(
     now: OffsetDateTime,
 ) -> ApiResult<Message> {
     match op {
-        ChannelOp::Create(new_message) => {
+        ChannelOp::Create(new_message, _) => {
             if let Some(reply_to) = new_message.reply_to {
                 check_reply_target(conn, host, text_channel_id, reply_to)
                     .await?;
@@ -244,7 +259,9 @@ async fn apply(
             )
             .await
         }
-        ChannelOp::Update { message_id, update } => {
+        ChannelOp::Update {
+            message_id, update, ..
+        } => {
             queries::messages::update(
                 conn,
                 host,

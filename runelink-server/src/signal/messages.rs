@@ -1,0 +1,445 @@
+//! Applies messages from Signal, along with their edits and deletions.
+//!
+//! Signal names a message by its author and the time it was sent. Storing that
+//! along with the message is what keeps one that arrives twice from appearing
+//! twice, and lets later edits, deletions, and replies find it.
+
+use std::collections::HashMap;
+
+use runelink_types::{
+    UserRef,
+    dm_channel::{DmChannel, DmChannelRole},
+    message::{MessageContent, MessageId, MessageUpdate, NewMessage},
+};
+use sqlx::PgConnection;
+use time::{Duration, OffsetDateTime};
+
+use super::{
+    Aci, Result, Signal,
+    cli::{Message, Text},
+    conversations::{self, user_ref},
+    markdown, shorten,
+};
+use crate::{
+    auth::Authorization,
+    error::{ApiError, ApiResult},
+    queries::{
+        self,
+        signal::{Chat, MessageKey},
+    },
+    state::AppState,
+};
+
+const MAX_BODY_CHARS: usize = 10_000;
+
+/// How long after a deletion the message can still arrive.
+const LATE_FOR: Duration = Duration::days(2);
+
+const CUT_OFF: &str = "\n[Cut off: open Signal to read all of it]";
+
+/// Where a change to a message came from, which is stored along with it.
+#[derive(Debug)]
+pub struct Import {
+    /// How Signal names the message from now on.
+    keys: Vec<MessageKey>,
+    expires_at: Option<OffsetDateTime>,
+}
+
+impl Import {
+    fn new(keys: Vec<MessageKey>, message: &Message) -> Self {
+        // Counted from arrival, since when it was read isn't known
+        let expires_at = (message.expires_in > 0).then(|| {
+            OffsetDateTime::now_utc()
+                + Duration::seconds(message.expires_in.into())
+        });
+        Self { keys, expires_at }
+    }
+
+    pub async fn store(
+        &self,
+        conn: &mut PgConnection,
+        message_id: MessageId,
+    ) -> ApiResult<()> {
+        for key in &self.keys {
+            queries::signal::insert_message(&mut *conn, *key, Some(message_id))
+                .await?;
+        }
+        if let Some(expires_at) = self.expires_at {
+            queries::signal::insert_expiration(conn, message_id, expires_at)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn receive(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    message: Message,
+) -> Result<()> {
+    let Some(dm_channel) =
+        conversations::get(state, signal, aci, &message.chat).await?
+    else {
+        return Ok(());
+    };
+    let key = MessageKey {
+        dm_channel_id: dm_channel.id,
+        author_aci: message.author,
+        sent_at: message.sent_at,
+    };
+    if queries::signal::find_message(&state.db_pool, key)
+        .await?
+        .is_none()
+    {
+        create(state, signal, aci, &dm_channel, vec![key], message).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn edit(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    target_sent_at: i64,
+    message: Message,
+) -> Result<()> {
+    if target_sent_at == message.sent_at
+        || !may_write(signal, aci, &message.chat, message.author).await?
+    {
+        log::warn!("Skipping a Signal edit that isn't allowed");
+        return Ok(());
+    }
+    let Some(dm_channel) =
+        conversations::get(state, signal, aci, &message.chat).await?
+    else {
+        return Ok(());
+    };
+    let key = MessageKey {
+        dm_channel_id: dm_channel.id,
+        author_aci: message.author,
+        sent_at: message.sent_at,
+    };
+    let target = MessageKey {
+        sent_at: target_sent_at,
+        ..key
+    };
+    let pool = &state.db_pool;
+    let edited = queries::signal::find_message(pool, target).await?;
+    if let Some(known) = queries::signal::find_message(pool, key).await? {
+        // An earlier version that arrives late still names the message
+        if edited.is_none() {
+            queries::signal::insert_message(&**pool, target, known).await?;
+        }
+        return Ok(());
+    }
+    match edited {
+        // Either it was sent before this host had the account, or it arrives
+        // later, and is then already there
+        None => {
+            let keys = vec![target, key];
+            create(state, signal, aci, &dm_channel, keys, message).await
+        }
+        Some(None) => {
+            Ok(queries::signal::insert_message(&**pool, key, None).await?)
+        }
+        Some(Some(message_id)) => {
+            update(state, aci, signal, &dm_channel, message_id, key, message)
+                .await
+        }
+    }
+}
+
+/// Whether someone may write in a chat. signal-cli checks that for messages,
+/// but not for edits.
+async fn may_write(
+    signal: &Signal,
+    aci: Aci,
+    chat: &Chat,
+    author: Aci,
+) -> Result<bool> {
+    let Chat::Group(id) = chat else {
+        return Ok(true);
+    };
+    if author == aci {
+        return Ok(true);
+    }
+    let groups = signal.cli.groups(aci).await?;
+    let group = groups.iter().find(|group| group.id == *id);
+    Ok(group.is_some_and(|group| {
+        group.members.iter().any(|member| {
+            member.aci == author && (member.is_admin || !group.only_admins_send)
+        })
+    }))
+}
+
+pub(super) async fn delete(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    chat: Chat,
+    by: Aci,
+    author: Aci,
+    target_sent_at: i64,
+) -> Result<()> {
+    // Without a chat, there is nothing to delete
+    let Some(dm_channel) = conversations::find(state, &chat).await? else {
+        return Ok(());
+    };
+    if by != author {
+        let role = queries::dm_channels::find_role(
+            &*state.db_pool,
+            dm_channel.id,
+            &user(state, signal, aci, by),
+        )
+        .await?;
+        if role != Some(DmChannelRole::Admin) {
+            log::warn!("Someone who isn't an admin tried to delete a message");
+            return Ok(());
+        }
+    }
+    let target = MessageKey {
+        dm_channel_id: dm_channel.id,
+        author_aci: author,
+        sent_at: target_sent_at,
+    };
+    match queries::signal::find_message(&state.db_pool, target).await? {
+        Some(Some(message_id)) => {
+            state
+                .actors
+                .delete_message(
+                    dm_channel.text_channel_id,
+                    message_id,
+                    Authorization::host(),
+                )
+                .await?;
+        }
+        Some(None) => {}
+        // Remembered for a while in case it arrives later
+        None => {
+            let now = OffsetDateTime::now_utc();
+            let oldest = (now - LATE_FOR).unix_timestamp() * 1000;
+            if target_sent_at >= oldest {
+                let pool = &*state.db_pool;
+                queries::signal::forget_deletions(pool, oldest).await?;
+                queries::signal::insert_message(pool, target, None).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn create(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    dm_channel: &DmChannel,
+    keys: Vec<MessageKey>,
+    message: Message,
+) -> Result<()> {
+    if message.author != aci {
+        conversations::create_user(state, signal, aci, message.author).await?;
+    }
+    let import = Import::new(keys, &message);
+    let expires = import.expires_at.is_some();
+    let (reply_to, body) =
+        content(state, signal, aci, dm_channel, &message).await?;
+    let sent_at = i128::from(message.sent_at.max(0)) * 1_000_000;
+    let now = OffsetDateTime::now_utc();
+    // Not past now, as other people's clocks aren't trusted
+    let sent_at = OffsetDateTime::from_unix_timestamp_nanos(sent_at)
+        .map_or(now, |sent_at| sent_at.min(now));
+    let new_message = NewMessage {
+        author: user(state, signal, aci, message.author),
+        body,
+        reply_to,
+        metadata: None,
+        attachments: Vec::new(),
+        idempotency_key: None,
+        profile_id: None,
+        displayed_created_at: Some(sent_at),
+    };
+    state
+        .actors
+        .import_message(dm_channel.text_channel_id, new_message, import)
+        .await?;
+    if expires {
+        signal.expirations.notify_one();
+    }
+    Ok(())
+}
+
+async fn update(
+    state: &AppState,
+    aci: Aci,
+    signal: &Signal,
+    dm_channel: &DmChannel,
+    message_id: MessageId,
+    key: MessageKey,
+    message: Message,
+) -> Result<()> {
+    let pool = &state.db_pool;
+    let (_, body) = content(state, signal, aci, dm_channel, &message).await?;
+    let latest = queries::signal::latest_version(pool, message_id).await?;
+    loop {
+        let mut conn = pool.acquire().await.map_err(ApiError::from)?;
+        let stored = queries::messages::get_by_id(
+            &mut *conn,
+            state.config.public_host(),
+            message_id,
+        )
+        .await?;
+        drop(conn);
+        let is_deleted =
+            matches!(stored.content, MessageContent::Deleted { .. });
+        // An older edit that arrives late changes nothing
+        if is_deleted || latest.is_some_and(|latest| latest > key.sent_at) {
+            let id = Some(message_id);
+            queries::signal::insert_message(&**pool, key, id).await?;
+            return Ok(());
+        }
+        let update = MessageUpdate {
+            body: Some(body.clone()),
+            metadata: None,
+            attachments: None,
+            expected_updated_at: stored.updated_at,
+        };
+        let edited = state
+            .actors
+            .import_edit(
+                dm_channel.text_channel_id,
+                message_id,
+                update,
+                Import::new(vec![key], &message),
+            )
+            .await;
+        match edited {
+            // It changed here in between
+            Err(ApiError::Conflict(_)) => {}
+            edited => {
+                edited?;
+                signal.expirations.notify_one();
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Which message it replies to, and its text, in which a quote of a message
+/// that this host doesn't have comes first.
+async fn content(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    dm_channel: &DmChannel,
+    message: &Message,
+) -> Result<(Option<MessageId>, String)> {
+    let mut mentioned = message.text.mentioned().collect::<Vec<_>>();
+    let mut reply_to = None;
+    if let Some(quote) = &message.quote {
+        let key = MessageKey {
+            dm_channel_id: dm_channel.id,
+            author_aci: quote.author,
+            sent_at: quote.sent_at,
+        };
+        reply_to = queries::signal::find_message(&state.db_pool, key)
+            .await?
+            .flatten();
+        mentioned.push(quote.author);
+        mentioned.extend(quote.text.mentioned());
+    }
+    let names = names(state, signal, aci, mentioned).await?;
+    let text = |text: &Text, is_own: bool| {
+        // PostgreSQL has no text with this character
+        text.with_names(&names, is_own).replace('\0', "")
+    };
+    let mut lines = vec![text(&message.text, message.author == aci)];
+    lines.retain(|text| !text.trim().is_empty());
+    lines.extend(message.placeholders.iter().map(|line| line.to_string()));
+    let mut body = lines.join("\n");
+    if let Some(quote) = &message.quote
+        && reply_to.is_none()
+    {
+        let author = names.get(&quote.author).map_or("Someone", |name| name);
+        // Whoever replies can quote anything
+        let quoted = format!(
+            "[Original message not found]\n{}: {}",
+            markdown::escape_name(author),
+            text(&quote.text, false)
+        );
+        let quoted = quoted
+            .lines()
+            .map(|line| format!("> {line}\n"))
+            .collect::<String>();
+        body = format!("{quoted}\n{body}");
+    }
+    Ok((reply_to, shorten(body, MAX_BODY_CHARS, CUT_OFF)))
+}
+
+async fn names(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    people: Vec<Aci>,
+) -> Result<HashMap<Aci, String>> {
+    let mut names = HashMap::new();
+    for person in people {
+        let user_ref = user(state, signal, aci, person);
+        match queries::users::get_by_ref(&*state.db_pool, user_ref).await {
+            Ok(user) => {
+                names.insert(person, user.display_name.unwrap_or(user.name));
+            }
+            Err(ApiError::NotFound) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(names)
+}
+
+/// The user who stands for an account here, which is the person's own for
+/// theirs.
+pub(super) fn user(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    author: Aci,
+) -> UserRef {
+    if author == aci {
+        signal.config.user.clone()
+    } else {
+        user_ref(state, author)
+    }
+}
+
+/// Deletes disappearing messages once it is time, for as long as the host
+/// runs.
+pub(super) async fn expire(state: &AppState, signal: &Signal) {
+    loop {
+        let wait = match delete_expired(state).await {
+            Ok(Some(next)) => {
+                let wait = next - OffsetDateTime::now_utc();
+                wait.try_into().unwrap_or(std::time::Duration::ZERO)
+            }
+            Ok(None) => std::time::Duration::MAX,
+            Err(error) => {
+                log::error!("Couldn't delete disappearing messages: {error}");
+                super::RETRY_DELAY
+            }
+        };
+        let _ = tokio::time::timeout(wait, signal.expirations.notified()).await;
+    }
+}
+
+/// Returns when the next one disappears.
+async fn delete_expired(state: &AppState) -> ApiResult<Option<OffsetDateTime>> {
+    for (message_id, text_channel_id) in
+        queries::signal::get_expired(&state.db_pool).await?
+    {
+        state
+            .actors
+            .delete_message(text_channel_id, message_id, Authorization::host())
+            .await?;
+        queries::signal::delete_expiration(&state.db_pool, message_id).await?;
+    }
+    queries::signal::next_expiration(&state.db_pool).await
+}

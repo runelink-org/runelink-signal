@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM signal_messages WHERE message_id IS NULL AND sent_at < $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e43430529c093b26ad5d6bbd62b8fad90b5f0edf5bccf99dc8d88a019c02fe10"
+}

@@ -16,6 +16,8 @@ pub struct Contact {
     pub own_name: Option<String>,
     /// Whether the person has them as a contact.
     pub is_saved: bool,
+    /// After how many seconds messages disappear, or 0 if they don't.
+    pub expires_in: i32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +50,7 @@ struct JsonContact {
     nick_given_name: Option<String>,
     nick_family_name: Option<String>,
     is_hidden: bool,
+    message_expiration_time: i32,
     profile: Option<JsonProfile>,
 }
 
@@ -80,6 +83,7 @@ impl JsonContact {
             saved_name: saved,
             own_name: profile.or(named(self.username)),
             is_saved,
+            expires_in: self.message_expiration_time,
         })
     }
 }
