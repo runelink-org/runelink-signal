@@ -9,6 +9,10 @@ It is one program with two sides:
 
 The person whose account it is has the handle `me`. Their contacts are `ben`, `cara`, and `dan`, and `eve` is only in a group with them. The groups are "Climbing", whose admin is `ben`, and "Book club", whose admin is `me`.
 
+## Demo
+
+`make signal-demo` runs everything at once: a home host, a host with the adapter, and the simulated Signal, linked and with a few messages. It then says how to log in with a web client. It needs the Postgres server at `DATABASE_URL`, with a role that can create databases, and replaces the databases `runelink_signal_demo_home` and `runelink_signal_demo_adapter` each time.
+
 ## Doing things in Signal
 
 `signal-simulator act` does something as someone. People are named by handle, groups by title, and messages by their text:

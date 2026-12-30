@@ -1,5 +1,7 @@
 # RuneLink
 
+> This is a fork with an adapter for Signal, which [SIGNAL.md](SIGNAL.md) is about.
+
 RuneLink is an **experimental** federated messaging network with a Slack/Discord-style model: **servers** contain **channels**, and channels contain **messages**.
 
 This repo contains:
@@ -34,6 +36,7 @@ This is a Rust workspace (see `Cargo.toml`) with these crates:
 - `runelink-client`: reusable Rust client library for talking to RuneLink hosts over HTTP and the client WebSocket (`runelink_client::ws`).
 - `runelink-tools`: tools that let AI models act on RuneLink as a user, built on `runelink-client`. Hosts offer them over MCP.
 - `runelink-types`: shared request/response and host types.
+- `runelink-signal-simulator`: a simulated Signal for tests and the demo. Only in this fork.
 
 ## Federation (high level)
 

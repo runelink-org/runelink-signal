@@ -1,4 +1,4 @@
-.PHONY: migrate help fmt sqlx-prepare check build test test-e2e perf-build perf perf-serve verify update lint dev dev-server
+.PHONY: migrate help fmt sqlx-prepare check build test test-e2e perf-build perf perf-serve signal-demo verify update lint dev dev-server
 
 # Ensure commands work even when rustup has no default toolchain set.
 # Users can override, e.g. `make check-server TOOLCHAIN=nightly`.
@@ -15,6 +15,7 @@ help:
 	@echo "  test-e2e     - Run end-to-end tests on new databases"
 	@echo "  perf         - Compare the host's performance to BASE's"
 	@echo "  perf-serve   - Run seeded hosts to measure the web client with"
+	@echo "  signal-demo  - Run the Signal adapter with a simulated Signal"
 	@echo "  update       - Update the dependency lockfile"
 	@echo "  lint         - Run Clippy on all targets and features"
 	@echo "  verify       - Run formatting and all checks"
@@ -57,6 +58,12 @@ perf: perf-build
 	cd target/perf/base && SQLX_OFFLINE=true $(CARGO) +$(TOOLCHAIN) build --release -p runelink-server --target-dir $(CURDIR)/target/perf
 	git worktree remove --force target/perf/base
 	target/release/runelink-perf target/perf/release/runelink-server target/release/runelink-server $(PERF_ARGS)
+
+# Runs the Signal adapter with a simulated Signal, to try it in a web client. See
+# runelink-signal-simulator/README.md.
+signal-demo:
+	$(CARGO) +$(TOOLCHAIN) build -p runelink-server -p runelink-signal-simulator
+	runelink-signal-simulator/demo.sh
 
 # Keeps seeded hosts running, to measure the web client with.
 perf-serve: perf-build

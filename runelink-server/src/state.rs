@@ -7,7 +7,7 @@ use crate::{
     actors::Actors, asset_storage::AssetStorage, asset_uploads::AssetUploads,
     asset_urls::HostUrls, config::HostConfig, db::DbPool,
     key_manager::KeyManager, oauth::AuthorizationCodes,
-    peer_policy::PeerPolicy, presence::Presence, ws,
+    peer_policy::PeerPolicy, presence::Presence, signal::Signal, ws,
 };
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -33,6 +33,8 @@ pub struct AppState {
     pub actors: Actors,
     pub presence: Presence,
     pub authorization_codes: AuthorizationCodes,
+    /// Set if this host is for a Signal account.
+    pub signal: Option<Arc<Signal>>,
 }
 
 impl AppState {

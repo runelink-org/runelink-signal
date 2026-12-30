@@ -44,7 +44,7 @@ key_dir = "/home/your-user/.local/share/runelink/keys"
 # secret_access_key = "..."
 
 # Makes this a host for one person's Signal account, which only they can use.
-# See the README before you link an account.
+# See SIGNAL.md before you link an account.
 # [hosts.signal]
 # The person, on their home host, which has to be another one
 # user = "alice@example.com"

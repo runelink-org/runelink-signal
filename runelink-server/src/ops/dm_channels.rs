@@ -37,6 +37,7 @@ use crate::{
     config::{HostConfig, Locality},
     error::{ApiError, ApiResult},
     queries,
+    signal::changes,
     state::AppState,
 };
 
@@ -57,10 +58,12 @@ pub async fn create(
             FederationWsReply::DmChannelsCreate(dm_channel) => dm_channel
         );
     }
-    check_not_signal(state)?;
     let creator = session.user_ref.clone().ok_or_else(|| {
         ApiError::AuthError("DM channels are created for a user".into())
     })?;
+    if let Some(signal) = &state.signal {
+        return changes::create(state, signal, new_dm_channel).await;
+    }
     let (content, members) = members(&state.config, creator, new_dm_channel)?;
     let id = DmChannelId::new();
     create_with_members(state, Some(session), id, content, members).await
@@ -742,13 +745,15 @@ fn check_one_to_one_membership(
     Ok(())
 }
 
-/// Chats on a host for a Signal account follow what happens in Signal, so
-/// nobody changes them here.
+/// Chats on a host for a Signal account follow what happens in Signal, and
+/// nobody else can reach their contacts.
 fn check_not_signal(state: &AppState) -> ApiResult<()> {
     if state.config.signal.is_some() {
-        return Err(ApiError::BadRequest(
-            "Chats with Signal can only be started or changed in Signal".into(),
-        ));
+        return Err(ApiError::BadRequest(format!(
+            "Signal contacts can only be in chats on {}, which are only \
+             changed in Signal",
+            state.config.public_host()
+        )));
     }
     Ok(())
 }

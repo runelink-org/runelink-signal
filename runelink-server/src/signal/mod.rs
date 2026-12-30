@@ -6,6 +6,7 @@
 //!
 //! - [`conversations`] mirrors the person's contacts and groups.
 //! - [`link`](mod@link) links the account.
+//! - [`changes`] starts chats with contacts.
 //! - [`receive`] applies what happens in Signal, in order, for which
 //!   [`messages`] has the messages, and [`reading`] what was read on the phone.
 //! - [`outbox`] sends what the person does here.
@@ -32,6 +33,7 @@ use uuid::Uuid;
 
 use crate::{db::DbPool, error::ApiError, queries, state::AppState};
 
+pub mod changes;
 pub mod cli;
 mod config;
 mod conversations;
@@ -62,6 +64,8 @@ pub struct Signal {
     cli: cli::Client,
     /// Whether signal-cli has the account, and what happens in Signal arrives.
     connected: AtomicBool,
+    /// Held while a chat is created, which must not happen twice at once.
+    creating: tokio::sync::Mutex<()>,
     /// Told when a new message will disappear.
     expirations: Notify,
     /// When the person was told things that others can cause.
@@ -73,6 +77,7 @@ impl Signal {
         Ok(Self {
             cli: cli::Client::new(config.cli.port)?,
             connected: AtomicBool::new(false),
+            creating: tokio::sync::Mutex::default(),
             expirations: Notify::new(),
             told: Mutex::default(),
             config,

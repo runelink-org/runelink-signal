@@ -789,3 +789,27 @@ async fn the_person_is_told_when_signal_needs_attention() {
     setup.send(&climbing, "Back again").await;
     signal.wait_for_message("Back again").await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn chats_are_started_with_contacts() {
+    let setup = Setup::new().await;
+    let climbing = setup.chat("Climbing").await;
+    let cara = setup.contact(&climbing, "Cara Mock").await;
+    // Only this host can reach her
+    let home = &setup.me.user_ref.host;
+    setup.me.create_dm(&cara, home).await.unwrap_err();
+    let start = async || {
+        let reply = setup.me.create_dm(&cara, &setup.adapter.host).await;
+        match reply.ok()? {
+            ClientWsReply::DmChannelsCreate(chat) => Some(chat),
+            reply => panic!("unexpected reply: {reply:?}"),
+        }
+    };
+    // Works shortly after the groups show up
+    let chat = wait_for("the chat", start).await;
+    assert_eq!(start().await.unwrap().id, chat.id);
+    setup.send(&chat, "Hi Cara").await;
+    let sent = setup.signal.wait_for_message("Hi Cara").await;
+    assert_eq!(sent["chat"], json!({ "with": "cara" }));
+}

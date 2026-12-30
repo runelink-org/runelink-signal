@@ -100,7 +100,10 @@ pub(super) async fn sync(
 /// which otherwise stops using Signal.
 /// Someone else can register their name once they deleted it, and must not get
 /// into their chats.
-async fn is_same_person(state: &AppState, signal: &Signal) -> Result<bool> {
+pub(super) async fn is_same_person(
+    state: &AppState,
+    signal: &Signal,
+) -> Result<bool> {
     let user_ref = &signal.config.user;
     let user = match ops::users::get_by_ref(state, user_ref.clone()).await {
         Ok(user) => user,
@@ -311,6 +314,7 @@ pub(super) async fn get_or_create(
     id: DmChannelId,
     user_ref: UserRef,
 ) -> Result<DmChannel> {
+    let _creating = signal.creating.lock().await;
     let pool = &*state.db_pool;
     let host = state.config.public_host();
     match queries::dm_channels::get_by_id(pool, host, id).await {
