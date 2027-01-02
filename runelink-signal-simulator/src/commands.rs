@@ -564,7 +564,7 @@ impl World {
     }
 }
 
-/// signal-cli names a file by its path, and guesses what it is from that.
+/// signal-cli names a file by its path.
 fn read_attachment(path: &PathBuf) -> Result<Attachment, Failure> {
     let file = fs::read(path).map_err(|error| {
         let path = path.display();

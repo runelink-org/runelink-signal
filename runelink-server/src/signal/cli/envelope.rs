@@ -91,7 +91,7 @@ pub struct Message {
 #[derive(Debug, PartialEq, Eq)]
 pub struct File {
     /// What signal-cli stores it as.
-    pub id: Option<String>,
+    pub id: String,
     /// What the sender calls it, or what it is.
     pub name: String,
     pub content_type: String,
@@ -551,11 +551,10 @@ impl Attachment {
             _ => ("file", "[File: open Signal to view it]"),
         };
         // Photos have no name, but signal-cli knows what theirs should end in
-        let id = self.id;
+        let id = self.id.unwrap_or_default();
         let name = self.filename.filter(|it| !it.is_empty());
         let name = name.unwrap_or_else(|| {
-            let end = id.as_deref().and_then(|id| id.rsplit_once('.'));
-            end.map_or(kind_name.into(), |(_, end)| {
+            id.rsplit_once('.').map_or(kind_name.into(), |(_, end)| {
                 format!("{kind_name}.{end}")
             })
         });

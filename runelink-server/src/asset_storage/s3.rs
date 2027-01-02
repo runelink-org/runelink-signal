@@ -34,7 +34,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_URL_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 /// The slowest that a file may be sent or read, in bytes per second.
-const MIN_SPEED: u64 = 100_000;
+const MIN_UPLOAD_SPEED: u64 = 100_000;
 
 /// A bucket of an S3-compatible service.
 #[derive(Clone, Deserialize)]
@@ -101,7 +101,7 @@ impl S3Storage {
 impl AssetStorage for S3Storage {
     async fn store(&self, asset: &Asset, path: &Path) -> ApiResult<()> {
         let file = File::open(path).await.map_err(storage_error)?;
-        let time_to_send = Duration::from_secs(asset.size / MIN_SPEED);
+        let time_to_send = Duration::from_secs(asset.size / MIN_UPLOAD_SPEED);
         let url = self
             .bucket
             .put_object(Some(&self.credentials), &asset.id.to_string())
@@ -144,7 +144,7 @@ impl AssetStorage for S3Storage {
             .bucket
             .get_object(Some(&self.credentials), &asset.id.to_string())
             .sign(REQUEST_URL_LIFETIME);
-        let time_to_read = Duration::from_secs(asset.size / MIN_SPEED);
+        let time_to_read = Duration::from_secs(asset.size / MIN_UPLOAD_SPEED);
         let request = self.client.get(url).timeout(TIMEOUT + time_to_read);
         let response = send(request).await?.ok_or(ApiError::NotFound)?;
         let mut file = File::create(path).await.map_err(storage_error)?;

@@ -568,7 +568,7 @@ async fn asset_stores_can_have_a_total_limit() {
 }
 
 /// The files of a storage service by path, or `None` while it is down.
-type StoredFiles = Arc<Mutex<Option<HashMap<String, (HeaderMap, Bytes)>>>>;
+pub type StoredFiles = Arc<Mutex<Option<HashMap<String, (HeaderMap, Bytes)>>>>;
 
 /// Responds as an S3-compatible service, but without checking signatures. It
 /// takes a while to store a file that contains "slow".
@@ -603,6 +603,26 @@ async fn respond(
     }
 }
 
+/// Starts a storage service. Returns its files, its URL, and the config to use
+/// it.
+pub async fn start_bucket() -> (StoredFiles, String, String) {
+    let files: StoredFiles = Arc::new(Mutex::new(Some(HashMap::new())));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let service = Router::new().fallback(respond).with_state(files.clone());
+    tokio::spawn(axum::serve(listener, service).into_future());
+    let config = format!(
+        "[hosts.asset_storage]\n\
+         type = \"s3\"\n\
+         endpoint = {endpoint:?}\n\
+         bucket = \"files\"\n\
+         region = \"auto\"\n\
+         access_key_id = \"key\"\n\
+         secret_access_key = \"secret\"\n"
+    );
+    (files, endpoint, config)
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL, so make test-e2e runs it"]
 async fn files_can_be_stored_in_a_bucket() {
@@ -627,21 +647,9 @@ async fn files_can_be_stored_in_a_bucket() {
     ))
     .await;
 
-    let files: StoredFiles = Arc::new(Mutex::new(Some(HashMap::new())));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let service = Router::new().fallback(respond).with_state(files.clone());
-    tokio::spawn(axum::serve(listener, service).into_future());
+    let (files, endpoint, config) = start_bucket().await;
     host.kill();
-    host.add_config(&format!(
-        "[hosts.asset_storage]\n\
-         type = \"s3\"\n\
-         endpoint = {endpoint:?}\n\
-         bucket = \"files\"\n\
-         region = \"auto\"\n\
-         access_key_id = \"key\"\n\
-         secret_access_key = \"secret\"\n"
-    ));
+    host.add_config(&config);
     host.run().await;
     let mut alice = TestUser::connect(&host, "alice");
     alice.log_in(PASSWORD).await.unwrap();

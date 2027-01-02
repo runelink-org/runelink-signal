@@ -33,9 +33,9 @@ use crate::{
 const MAX_CHANGE_AGE: Duration = Duration::DAY;
 const MAX_VERSIONS: usize = 11;
 
-/// The largest file that Signal's apps take, and the most for one message, as
-/// others wait while it is sent.
-const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// The largest file that Signal's apps take. All files of a message together
+/// can't be larger either, as other messages wait while it is sent.
+const MAX_TOTAL_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
 const STOPPED: &str = "someone else may have this contact's phone number now";
 
@@ -63,6 +63,29 @@ async fn check_conversation(
         return refuse(format!("Nothing is sent here, since {STOPPED}"));
     }
     Ok(())
+}
+
+/// A change to someone's reaction to a message, after the removals of their
+/// other ones. In Signal, each person has one reaction to a message, which
+/// another one replaces. Whichever one it says is gone, none is left.
+pub async fn replace_reactions(
+    conn: &mut PgConnection,
+    message_id: MessageId,
+    change: &ReactionChange,
+) -> ApiResult<Vec<ReactionChange>> {
+    let user = Some(&change.user_ref);
+    let ids = [message_id.as_uuid()];
+    let reactions = queries::reactions::get(conn, &ids, user).await?;
+    let own = reactions.into_values().flat_map(|reactions| reactions.own);
+    let others = own.filter(|emoji| *emoji != change.emoji);
+    Ok(others
+        .map(|emoji| ReactionChange {
+            emoji,
+            reacted: false,
+            ..change.clone()
+        })
+        .chain([change.clone()])
+        .collect())
 }
 
 /// Store what to tell Signal about a reaction that the person just added or
@@ -114,7 +137,7 @@ pub async fn record(
     let has_files = !message.attachments.is_empty();
     if kind == OutboxKind::Send
         && message.attachments.iter().map(|it| it.size).sum::<u64>()
-            > MAX_FILE_BYTES
+            > MAX_TOTAL_FILE_BYTES
     {
         return refuse(
             "A message in Signal can only have files of up to 100 MiB in total",
@@ -180,6 +203,7 @@ pub async fn record(
             OutboxKind::Edit if versions.len() >= MAX_VERSIONS => {
                 return refuse("Signal only allows ten edits of a message");
             }
+            // The edit can add files or remove them all
             OutboxKind::Edit
                 if has_files
                     || queries::signal::is_rewritten(
@@ -212,8 +236,8 @@ fn replies_to_notice(message: &Message) -> bool {
 
 /// Sends what is in the outbox, for as long as the host runs.
 pub(super) async fn run(state: &AppState, signal: &Signal) {
-    files::clear_outgoing(signal);
     loop {
+        files::clear_outgoing(signal);
         match send_next(state, signal).await {
             Ok(true) => {}
             // A request that was dropped halfway tells nobody, and nor does
@@ -333,10 +357,9 @@ async fn send(
         quote = versions.last().copied();
     }
     drop(conn);
-    let files =
-        files::export(state, signal, item.id, &message.attachments).await;
+    let attachments = &message.attachments;
     // Trying again would keep others waiting
-    let Ok(files) = files else {
+    let Ok(files) = files::export(state, signal, attachments).await else {
         return Ok(Outcome::Refused("its files couldn't be read"));
     };
     let version = match item.kind {
@@ -359,8 +382,8 @@ async fn send(
     let new = NewText {
         chat: &item.chat,
         text,
-        files: &files.paths,
-        file_bytes: files.bytes,
+        files: &files,
+        file_bytes: attachments.iter().map(|it| it.size).sum(),
         quote,
         version,
     };

@@ -131,22 +131,11 @@ pub(super) async fn set(
         }
         TextChannelOwner::Server(_) => None,
     };
-    let mut changes = Vec::new();
-    // In Signal, each person has one reaction to a message, which another one
-    // replaces. Whichever one Signal says is gone, none is left.
+    let mut changes = vec![change.clone()];
     if signal.is_some() && (change.reacted || auth.is_host()) {
-        let user = Some(&change.user_ref);
-        let reactions = queries::reactions::get(&mut tx, &ids, user).await?;
-        let own = reactions.into_values().flat_map(|reactions| reactions.own);
-        changes.extend(own.filter(|emoji| *emoji != change.emoji).map(
-            |emoji| ReactionChange {
-                emoji,
-                reacted: false,
-                ..change.clone()
-            },
-        ));
+        changes =
+            signal::replace_reactions(&mut tx, message_id, change).await?;
     }
-    changes.push(change.clone());
     let mut changed = Vec::new();
     for change in changes {
         let is_change = queries::reactions::set(

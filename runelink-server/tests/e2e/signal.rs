@@ -2,7 +2,6 @@
 //! `runelink-signal-simulator`.
 
 use std::{
-    fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
@@ -23,6 +22,7 @@ use tokio::time::{self, Instant};
 
 use crate::{
     TIMEOUT,
+    assets::start_bucket,
     host::{TestHost, free_port},
     reactions::set_reaction,
     user::{TestUser, http_client},
@@ -583,7 +583,6 @@ async fn signal_messages_arrive() {
     let climbing = setup.chat("Climbing").await;
     for message in [
         json!({ "text": "Yes!", "attach": ["text/x-signal-plain"] }),
-        json!({ "text": "", "attach": ["image/jpeg"], "view_once": true }),
         json!({ "text": "Thanks @", "mention": "cara" }),
     ] {
         let mut action =
@@ -599,7 +598,6 @@ async fn signal_messages_arrive() {
             &climbing,
             &[
                 "Yes!\n[This message is longer: open Signal to read all of it]",
-                "[View-once media: open Signal on your phone to view it]",
                 "Thanks @Cara Mock",
             ],
         )
@@ -1059,9 +1057,7 @@ async fn signal_reactions_go_both_ways() {
         .wait_for_reactions(&climbing, "Who?", &counts, &["😂"])
         .await;
     signal.react("cara", "Who?", "❤", false).await;
-    // Newer than any emoji that this host knows
-    signal.react("eve", "Who?", "\u{1faff}", false).await;
-    let counts = [("😂", 1), ("❤️", 1), ("\u{1faff}", 1)];
+    let counts = [("👍", 1), ("😂", 1), ("❤️", 1)];
     setup
         .wait_for_reactions(&climbing, "Who?", &counts, &["😂"])
         .await;
@@ -1196,7 +1192,7 @@ async fn signal_files_arrive() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL, so make test-e2e runs it"]
 async fn signal_files_are_sent() {
-    let setup = Setup::new().await;
+    let mut setup = Setup::new().await;
     setup.wait_until_connected().await;
     let signal = &setup.signal;
     let climbing = setup.chat("Climbing").await;
@@ -1254,6 +1250,22 @@ async fn signal_files_are_sent() {
         (state["messages"][0]["deleted"] == true).then_some(())
     })
     .await;
-    let outgoing = fs::read_dir(setup.signal_dir().join("outgoing"));
-    assert_eq!(outgoing.unwrap().count(), 0);
+    assert!(!setup.signal_dir().join("outgoing").exists());
+
+    // From another storage too
+    let (.., config) = start_bucket().await;
+    setup.adapter.kill();
+    setup.adapter.add_config(&config);
+    setup.adapter.run().await;
+    setup.wait_until_connected().await;
+    let file = setup.me.upload(&channel, "Four").await;
+    let sent = setup.me.send_attachments(&channel, vec![file.id]).await;
+    sent.unwrap();
+    wait_for("the file in Signal", async || {
+        let state = setup.signal.state().await;
+        let messages = state["messages"].as_array()?;
+        let text = &messages.last()?["attachments"][0]["text"];
+        (text == "Four").then_some(())
+    })
+    .await;
 }

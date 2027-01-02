@@ -53,7 +53,7 @@ mod typing;
 pub use config::{RawSignalConfig, SignalConfig};
 pub use link::link;
 pub use messages::Import;
-pub use outbox::{record, record_reaction};
+pub use outbox::{record, record_reaction, replace_reactions};
 
 /// How long to wait before trying again after something failed.
 const RETRY_DELAY: Duration = Duration::from_secs(2);

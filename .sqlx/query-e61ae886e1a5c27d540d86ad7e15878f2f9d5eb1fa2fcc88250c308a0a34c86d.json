@@ -63,9 +63,9 @@
       ]
     },
     "nullable": [
-      true,
-      true,
-      true,
+      null,
+      null,
+      null,
       true,
       true,
       null

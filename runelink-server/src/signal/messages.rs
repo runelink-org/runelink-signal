@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use runelink_types::{
-    Message as StoredMessage, UserRef,
+    UserRef,
     dm_channel::{DmChannel, DmChannelRole},
     message::{MessageContent, MessageId, MessageUpdate, NewMessage},
     reaction::ReactionChange,
@@ -270,11 +270,10 @@ pub(super) async fn react(
         return Ok(());
     };
     if by == aci {
-        // One from here can get to Signal before this gets here. If this is the
-        // later one, Signal then keeps the wrong one, which is rare.
-        let mut conn = pool.acquire().await.map_err(ApiError::from)?;
+        // One from here can also reach Signal after this, but before this gets
+        // here. Signal then keeps the earlier one, which is rare.
         let is_latest = queries::signal::replace_reaction(
-            &mut conn,
+            &**pool,
             message_id,
             reaction.sent_at,
         )
@@ -285,7 +284,7 @@ pub(super) async fn react(
     } else {
         conversations::create_user(state, signal, aci, by).await?;
     }
-    let emoji = ops::reactions::parse_any_emoji(&reaction.emoji);
+    let emoji = ops::reactions::parse_emoji(&reaction.emoji);
     let mut change = ReactionChange {
         user_ref: user(state, signal, aci, by),
         reacted: !reaction.is_removal && emoji.is_ok(),
@@ -370,15 +369,16 @@ async fn update(
     message: Message,
 ) -> Result<()> {
     let pool = &state.db_pool;
-    // An edit has the files again, but doesn't change them
-    let stored = find(state, message_id).await?.attachments.len();
-    let missing = message.files.iter().skip(stored);
-    let missing = missing.map(|file| file.placeholder).collect();
-    let (_, body) =
-        content(state, signal, aci, dm_channel, &message, missing).await?;
     let latest = queries::signal::latest_version(pool, message_id).await?;
     loop {
-        let stored = find(state, message_id).await?;
+        let mut conn = pool.acquire().await.map_err(ApiError::from)?;
+        let stored = queries::messages::get_by_id(
+            &mut *conn,
+            state.config.public_host(),
+            message_id,
+        )
+        .await?;
+        drop(conn);
         let is_deleted =
             matches!(stored.content, MessageContent::Deleted { .. });
         // An older edit that arrives late changes nothing
@@ -387,6 +387,11 @@ async fn update(
             queries::signal::insert_message(&**pool, key, id).await?;
             return Ok(());
         }
+        // It has the files again, but doesn't change them
+        let missing = message.files.iter().skip(stored.attachments.len());
+        let missing = missing.map(|file| file.placeholder).collect();
+        let (_, body) =
+            content(state, signal, aci, dm_channel, &message, missing).await?;
         let update = MessageUpdate {
             body: Some(body.clone()),
             metadata: None,
@@ -412,15 +417,6 @@ async fn update(
             }
         }
     }
-}
-
-async fn find(
-    state: &AppState,
-    message_id: MessageId,
-) -> ApiResult<StoredMessage> {
-    let mut conn = state.db_pool.acquire().await?;
-    let host = state.config.public_host();
-    queries::messages::get_by_id(&mut *conn, host, message_id).await
 }
 
 /// Which message it replies to, and its text, in which a quote of a message

@@ -158,7 +158,8 @@ async fn receive(
             }
             // In case a change came without an event
             _ = syncs.tick() => sync(state, signal, aci).await?,
-            // By now, what was downloaded before connecting was received
+            // The first time is long after connecting, when what was downloaded
+            // before that has been received
             _ = sweeps.tick() => files::sweep(signal).await,
             _ = checks.tick() => {
                 if find_account(state, signal, missing_since).await? != Some(aci) {
@@ -266,9 +267,8 @@ async fn apply(
                 author: message.author,
                 sent_at: message.sent_at,
             };
-            let view_once = message.view_once.clone();
+            files::discard(signal, &message.view_once).await;
             messages::receive(state, signal, aci, message).await?;
-            files::discard(signal, &view_once).await;
             // Writing there on the phone reads the chat, too
             if sent.author == aci {
                 reading::read(state, signal, &[sent]).await?;
@@ -292,12 +292,7 @@ async fn apply(
         Event::Edit {
             target_sent_at,
             message,
-        } => {
-            let view_once = message.view_once.clone();
-            messages::edit(state, signal, aci, target_sent_at, message).await?;
-            files::discard(signal, &view_once).await;
-            Ok(())
-        }
+        } => messages::edit(state, signal, aci, target_sent_at, message).await,
         Event::Delete {
             chat,
             by,

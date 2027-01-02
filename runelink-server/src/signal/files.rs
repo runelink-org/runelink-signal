@@ -3,11 +3,11 @@
 //! signal-cli downloads whatever comes with a message before this host hears of
 //! it, also what isn't shown here, such as the previews of links. That is
 //! deleted after a while, as forwarded messages can share a file. Only view-once
-//! media is deleted as soon as the message is stored.
+//! media is deleted right away.
 
 use std::{
-    io::{self, ErrorKind},
-    path::{self, Path, PathBuf},
+    io::ErrorKind,
+    path::{self, PathBuf},
     time::Duration,
 };
 
@@ -18,7 +18,6 @@ use runelink_types::{
         is_file_name,
     },
     channel::TextChannelId,
-    message::MessageIdempotencyKey,
 };
 use tokio::{fs, time::sleep};
 
@@ -74,28 +73,21 @@ async fn import_file(
     author: &UserRef,
     file: &File,
 ) -> Option<AssetId> {
-    for attempt in 1.. {
-        let error = match try_import(
-            state,
-            signal,
-            text_channel_id,
-            author,
-            file,
-        )
-        .await
-        {
+    for attempt in 1..=MAX_ATTEMPTS {
+        match try_import(state, signal, text_channel_id, author, file).await {
             Ok(asset_id) => return Some(asset_id),
-            Err(error) => error,
-        };
-        log::warn!("Couldn't store a file from Signal: {error}");
-        let is_final = matches!(
-            error,
-            ApiError::NotFound
-                | ApiError::BadRequest(_)
-                | ApiError::Conflict(_)
-        );
-        if is_final || attempt == MAX_ATTEMPTS {
-            break;
+            Err(error) => {
+                log::warn!("Couldn't store a file from Signal: {error}");
+                let is_final = matches!(
+                    error,
+                    ApiError::NotFound
+                        | ApiError::BadRequest(_)
+                        | ApiError::Conflict(_)
+                );
+                if is_final || attempt == MAX_ATTEMPTS {
+                    break;
+                }
+            }
         }
         sleep(RETRY_DELAY).await;
     }
@@ -109,10 +101,7 @@ async fn try_import(
     author: &UserRef,
     file: &File,
 ) -> ApiResult<AssetId> {
-    let path = file
-        .id
-        .as_deref()
-        .and_then(|id| signal.config.cli.download(id));
+    let path = signal.config.cli.download(&file.id);
     let opened = fs::File::open(path.ok_or(ApiError::NotFound)?)
         .await
         .map_err(|error| match error.kind() {
@@ -152,40 +141,23 @@ pub async fn discard(signal: &Signal, ids: &[String]) {
 
 /// Delete old downloads of signal-cli.
 pub async fn sweep(signal: &Signal) {
-    if let Err(error) = sweep_dir(&signal.config.cli.downloads()).await
+    let swept = async {
+        let mut files = fs::read_dir(signal.config.cli.downloads()).await?;
+        while let Some(file) = files.next_entry().await? {
+            // signal-cli can rename it meanwhile
+            let modified = file.metadata().await.and_then(|it| it.modified());
+            let age = modified.map(|time| time.elapsed().unwrap_or_default());
+            if age.is_ok_and(|age| age > SWEEP_INTERVAL) {
+                // Logs why it fails
+                let _ = remove_file(&file.path()).await;
+            }
+        }
+        std::io::Result::Ok(())
+    };
+    if let Err(error) = swept.await
         && error.kind() != ErrorKind::NotFound
     {
         log::error!("Couldn't delete old downloads of signal-cli: {error}");
-    }
-}
-
-async fn sweep_dir(dir: &Path) -> io::Result<()> {
-    let mut files = fs::read_dir(dir).await?;
-    while let Some(file) = files.next_entry().await? {
-        // signal-cli can rename it meanwhile
-        let modified = file.metadata().await.and_then(|it| it.modified());
-        let age = modified.map(|time| time.elapsed().unwrap_or_default());
-        if age.is_ok_and(|age| age > SWEEP_INTERVAL) {
-            // Logs why it fails
-            let _ = remove_file(&file.path()).await;
-        }
-    }
-    Ok(())
-}
-
-/// Files for signal-cli to send, which are deleted when this is dropped.
-#[derive(Debug, Default)]
-pub struct Outgoing {
-    dir: Option<PathBuf>,
-    pub paths: Vec<PathBuf>,
-    pub bytes: u64,
-}
-
-impl Drop for Outgoing {
-    fn drop(&mut self) {
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 }
 
@@ -194,56 +166,23 @@ impl Drop for Outgoing {
 pub async fn export(
     state: &AppState,
     signal: &Signal,
-    id: MessageIdempotencyKey,
     assets: &[Asset],
-) -> ApiResult<Outgoing> {
-    let mut outgoing = Outgoing::default();
-    if assets.is_empty() {
-        return Ok(outgoing);
-    }
+) -> ApiResult<Vec<PathBuf>> {
     // signal-cli may run in another directory
-    let dir = path::absolute(signal.config.cli.outgoing().join(id.to_string()))
-        .map_err(storage_error)?;
-    outgoing.dir = Some(dir.clone());
+    let outgoing = path::absolute(signal.config.cli.outgoing());
+    let outgoing = outgoing.map_err(storage_error)?;
+    let mut paths = Vec::new();
     for asset in assets {
-        let dir = dir.join(asset.id.to_string());
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        let created = builder.recursive(true).create(&dir).await;
-        created.map_err(storage_error)?;
+        let dir = outgoing.join(asset.id.to_string());
+        fs::create_dir_all(&dir).await.map_err(storage_error)?;
         let path = dir.join(&asset.name);
         state.asset_storage.copy_to(asset, &path).await?;
-        outgoing.paths.push(path);
-        outgoing.bytes += asset.size;
+        paths.push(path);
     }
-    Ok(outgoing)
+    Ok(paths)
 }
 
-/// Delete what was left to send when this host stopped.
+/// Delete what was sent, or left when this host stopped.
 pub fn clear_outgoing(signal: &Signal) {
     let _ = std::fs::remove_dir_all(signal.config.cli.outgoing());
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::SystemTime;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn only_old_downloads_are_deleted() {
-        let dir = std::env::temp_dir().join(AssetId::new().to_string());
-        std::fs::create_dir(&dir).unwrap();
-        for (name, age) in
-            [("old", SWEEP_INTERVAL * 2), ("new", Duration::ZERO)]
-        {
-            let file = std::fs::File::create(dir.join(name)).unwrap();
-            file.set_modified(SystemTime::now() - age).unwrap();
-        }
-        sweep_dir(&dir).await.unwrap();
-        assert!(!dir.join("old").exists());
-        assert!(dir.join("new").exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }

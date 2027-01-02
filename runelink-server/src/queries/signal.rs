@@ -786,37 +786,31 @@ pub async fn is_unsent(
 /// earlier changes out of the outbox, as this replaces them. Returns whether it
 /// is the latest change.
 pub async fn replace_reaction(
-    conn: &mut PgConnection,
+    executor: impl PgExecutor<'_>,
     message_id: MessageId,
     reacted_at: i64,
 ) -> ApiResult<bool> {
-    let result = sqlx::query!(
+    Ok(sqlx::query_scalar!(
         r#"
-        UPDATE signal_messages SET reacted_at = $2
-        WHERE message_id = $1 AND NOT EXISTS (
-            SELECT FROM signal_messages
-            WHERE message_id = $1 AND reacted_at > $2
+        WITH updated AS (
+            UPDATE signal_messages SET reacted_at = $2
+            WHERE message_id = $1 AND NOT EXISTS (
+                SELECT FROM signal_messages
+                WHERE message_id = $1 AND reacted_at > $2
+            )
+            RETURNING message_id
+        ), deleted AS (
+            DELETE FROM signal_outbox
+            WHERE message_id IN (SELECT message_id FROM updated)
+                AND kind IN ('react', 'unreact') AND NOT is_sending
         )
+        SELECT EXISTS (SELECT FROM updated) AS "is_latest!"
         "#,
         message_id.as_uuid(),
         reacted_at,
     )
-    .execute(&mut *conn)
-    .await?;
-    if result.rows_affected() == 0 {
-        return Ok(false);
-    }
-    sqlx::query!(
-        r#"
-        DELETE FROM signal_outbox
-        WHERE message_id = $1 AND kind IN ('react', 'unreact')
-            AND NOT is_sending
-        "#,
-        message_id.as_uuid(),
-    )
-    .execute(conn)
-    .await?;
-    Ok(true)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// The next one to send, or one that has waited for too long before that.
