@@ -31,6 +31,29 @@ fn parse_emoji(emoji: &str) -> ApiResult<&'static str> {
         })
 }
 
+/// Like [`parse_emoji`], but also takes symbols that may be newer emoji than
+/// this host knows, as Signal's apps can have those.
+pub fn parse_any_emoji(emoji: &str) -> ApiResult<&str> {
+    /// As many as the longest one has, a kiss of two people.
+    const MAX_CHARS: usize = 10;
+    // Where Unicode adds emoji, and the older symbols that new ones can be
+    // joined with
+    let is_symbol =
+        |c| matches!(c, '\u{2190}'..='\u{27bf}' | '\u{1f000}'..='\u{1ffff}');
+    // What joins them, and what makes an older symbol an emoji
+    let is_part = |c| is_symbol(c) || matches!(c, '\u{200d}' | '\u{fe0f}');
+    match parse_emoji(emoji) {
+        Err(_)
+            if emoji.starts_with(is_symbol)
+                && emoji.chars().all(is_part)
+                && emoji.chars().count() <= MAX_CHARS =>
+        {
+            Ok(emoji)
+        }
+        known => known,
+    }
+}
+
 /// Add or remove the session user's reaction to a message.
 pub async fn set(
     state: &AppState,
@@ -41,9 +64,15 @@ pub async fn set(
 ) -> ApiResult<MessageReactions> {
     match target {
         MessageTarget::Local(location) => {
+            // Others could have reacted with a newer one in Signal
+            let emoji = if reacted && state.config.signal.is_none() {
+                parse_emoji(&emoji)?
+            } else {
+                parse_any_emoji(&emoji)?
+            };
             let change = ReactionChange {
                 user_ref: session.require_user_ref()?.clone(),
-                emoji: parse_emoji(&emoji)?.into(),
+                emoji: emoji.into(),
                 reacted,
             };
             state
@@ -85,7 +114,7 @@ pub async fn get_users(
             queries::reactions::get_users(
                 &*state.db_pool,
                 message_ref.id,
-                parse_emoji(&emoji)?,
+                parse_any_emoji(&emoji)?,
                 page.after.as_ref(),
                 limit,
             )
@@ -129,6 +158,40 @@ pub mod auth {
 
         pub fn set(location: &MessageLocation) -> Req {
             owner_member(&location.host, location.owner).federated_only()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reactions_are_any_emoji_but_no_text() {
+        // The last ones are from a later Unicode version, as far as this knows
+        for (emoji, stored) in [
+            ("👍", "👍"),
+            ("👍🏽", "👍🏽"),
+            ("❤", "❤️"),
+            ("🇨🇭", "🇨🇭"),
+            ("\u{1faff}", "\u{1faff}"),
+            ("🙂\u{200d}\u{1faff}", "🙂\u{200d}\u{1faff}"),
+        ] {
+            assert_eq!(parse_any_emoji(emoji).unwrap(), stored);
+        }
+        let long = "👍".repeat(11);
+        for text in [
+            "",
+            "a",
+            "1",
+            " ",
+            "ok👍",
+            "漢",
+            "\u{202e}👍",
+            "\u{fe0f}",
+            &long,
+        ] {
+            assert!(parse_any_emoji(text).is_err(), "{text}");
         }
     }
 }

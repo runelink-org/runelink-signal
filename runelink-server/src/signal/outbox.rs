@@ -6,7 +6,11 @@
 //! wasn't sent, since a message that arrives twice can't be explained to
 //! others, while the person can be told about one that may be missing.
 
-use runelink_types::{dm_channel::DmChannelId, message::Message};
+use runelink_types::{
+    dm_channel::DmChannelId,
+    message::{Message, MessageId},
+    reaction::ReactionChange,
+};
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use tokio::time::{sleep, timeout};
@@ -34,6 +38,58 @@ const STOPPED: &str = "someone else may have this contact's phone number now";
 /// How often to look for something to send without being told.
 const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+fn refuse<T>(reason: impl Into<String>) -> ApiResult<T> {
+    Err(ApiError::BadRequest(reason.into()))
+}
+
+/// Refuse to send anything in a DM channel whose chat can't get it.
+async fn check_conversation(
+    conn: &mut PgConnection,
+    dm_channel_id: DmChannelId,
+) -> ApiResult<()> {
+    let Some(conversation) =
+        queries::signal::find_conversation(conn, dm_channel_id).await?
+    else {
+        return refuse("Nobody reads messages in this DM channel");
+    };
+    if let Some(refusal) = conversation.refusal {
+        return refuse(refusal);
+    }
+    if conversation.is_stopped {
+        return refuse(format!("Nothing is sent here, since {STOPPED}"));
+    }
+    Ok(())
+}
+
+/// Store what to tell Signal about a reaction that the person just added or
+/// removed in a DM channel, or refuse it.
+pub async fn record_reaction(
+    conn: &mut PgConnection,
+    dm_channel_id: DmChannelId,
+    message_id: MessageId,
+    change: &ReactionChange,
+) -> ApiResult<()> {
+    check_conversation(conn, dm_channel_id).await?;
+    let versions =
+        queries::signal::get_versions(&mut *conn, message_id).await?;
+    if versions.is_empty() {
+        // Such as if sending it failed after the person reacted
+        if !change.reacted {
+            return Ok(());
+        }
+        return refuse("Signal doesn't have this message");
+    }
+    let now = unix_millis(OffsetDateTime::now_utc());
+    queries::signal::replace_reaction(&mut *conn, message_id, now).await?;
+    let kind = if change.reacted {
+        OutboxKind::React
+    } else {
+        OutboxKind::Unreact
+    };
+    queries::signal::insert_outbox(conn, message_id, kind, Some(&change.emoji))
+        .await
+}
+
 /// Store what to tell Signal about a change that the person just made to a
 /// message in a DM channel, or refuse it.
 pub async fn record(
@@ -42,20 +98,7 @@ pub async fn record(
     kind: OutboxKind,
     message: &Message,
 ) -> ApiResult<()> {
-    let refuse = |reason: &str| Err(ApiError::BadRequest(reason.into()));
-    let Some(conversation) =
-        queries::signal::find_conversation(&mut *conn, dm_channel_id).await?
-    else {
-        return refuse("Nobody reads messages in this DM channel");
-    };
-    if let Some(refusal) = conversation.refusal {
-        return Err(ApiError::BadRequest(refusal));
-    }
-    if conversation.is_stopped {
-        return Err(ApiError::BadRequest(format!(
-            "Nothing is sent here, since {STOPPED}"
-        )));
-    }
+    check_conversation(conn, dm_channel_id).await?;
     if kind == OutboxKind::Send
         && (message.profile.is_some() || message.displayed_created_at.is_some())
     {
@@ -256,6 +299,15 @@ async fn send(
         drop(conn);
         return Ok(signal.cli.delete(aci, &item.chat, latest.sent_at).await?);
     };
+    if item.is_reaction() {
+        drop(conn);
+        let remove = item.kind == OutboxKind::Unreact;
+        let reacted = signal
+            .cli
+            .react(aci, &item.chat, latest, text, remove)
+            .await;
+        return Ok(reacted?);
+    }
     let host = state.config.public_host();
     let message =
         queries::messages::get_by_id(&mut *conn, host, item.message_id).await?;
@@ -304,9 +356,13 @@ async fn finish(
         OutboxKind::Send => "This message",
         OutboxKind::Edit => "The edit of this message",
         OutboxKind::Delete => "The deletion of this message",
+        OutboxKind::React => "Your reaction to this message",
+        OutboxKind::Unreact => "The removal of your reaction to this message",
     };
     let notice = match &outcome {
         Outcome::Sent { missed: 0, .. } => None,
+        // Not worth a message each time
+        Outcome::Sent { .. } if item.is_reaction() => None,
         Outcome::Sent { missed, total, .. } => Some(format!(
             "{subject} didn't reach {missed} of {total} people."
         )),

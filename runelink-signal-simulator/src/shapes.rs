@@ -228,6 +228,31 @@ pub fn delete(
     data
 }
 
+pub fn reaction(
+    world: &World,
+    message: &Message,
+    emoji: &str,
+    remove: bool,
+    sent_at: i64,
+) -> Value {
+    let author = person(world, &message.from);
+    json!({
+        "timestamp": sent_at,
+        "message": null,
+        "expiresInSeconds": message.expires_in,
+        "isExpirationUpdate": false,
+        "viewOnce": false,
+        "reaction": {
+            "emoji": emoji,
+            "targetAuthor": author.number,
+            "targetAuthorNumber": author.number,
+            "targetAuthorUuid": author.aci,
+            "targetSentTimestamp": message.sent_at.last(),
+            "isRemove": remove,
+        },
+    })
+}
+
 pub fn timer(seconds: u32, sent_at: i64) -> Value {
     json!({
         "timestamp": sent_at,

@@ -709,6 +709,8 @@ pub enum OutboxKind {
     Send,
     Edit,
     Delete,
+    React,
+    Unreact,
 }
 
 /// A change to a message that Signal hasn't been told yet.
@@ -720,17 +722,23 @@ pub struct OutboxItem {
     pub message_id: MessageId,
     pub text_channel_id: TextChannelId,
     pub chat: Chat,
-    /// The text, unless it is a deletion.
+    /// The text, or the emoji of a reaction, unless it is a deletion.
     pub body: Option<String>,
     pub is_sending: bool,
     /// Whether it has waited for too long: an hour for a message, which may no
     /// longer be what the person wants to say, or a day for a change to one,
-    /// which Signal's apps then ignore.
+    /// as Signal's apps then ignore edits and deletions.
     pub is_expired: bool,
     /// After how many seconds messages in the chat disappear.
     pub expires_in: i32,
     /// Whether nothing is sent to the chat anymore.
     pub is_stopped: bool,
+}
+
+impl OutboxItem {
+    pub fn is_reaction(&self) -> bool {
+        matches!(self.kind, OutboxKind::React | OutboxKind::Unreact)
+    }
 }
 
 pub async fn insert_outbox(
@@ -771,6 +779,43 @@ pub async fn is_unsent(
     .fetch_optional(executor)
     .await?;
     Ok(unsent.is_some())
+}
+
+/// Remember when the person changed their reaction to a message, and take
+/// earlier changes out of the outbox, as this replaces them. Returns whether it
+/// is the latest change.
+pub async fn replace_reaction(
+    conn: &mut PgConnection,
+    message_id: MessageId,
+    reacted_at: i64,
+) -> ApiResult<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE signal_messages SET reacted_at = $2
+        WHERE message_id = $1 AND NOT EXISTS (
+            SELECT FROM signal_messages
+            WHERE message_id = $1 AND reacted_at > $2
+        )
+        "#,
+        message_id.as_uuid(),
+        reacted_at,
+    )
+    .execute(&mut *conn)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query!(
+        r#"
+        DELETE FROM signal_outbox
+        WHERE message_id = $1 AND kind IN ('react', 'unreact')
+            AND NOT is_sending
+        "#,
+        message_id.as_uuid(),
+    )
+    .execute(conn)
+    .await?;
+    Ok(true)
 }
 
 /// The next one to send, or one that has waited for too long before that.

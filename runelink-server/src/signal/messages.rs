@@ -1,8 +1,9 @@
-//! Applies messages from Signal, along with their edits and deletions.
+//! Applies messages from Signal, along with their edits, deletions, and
+//! reactions.
 //!
 //! Signal names a message by its author and the time it was sent. Storing that
 //! along with the message is what keeps one that arrives twice from appearing
-//! twice, and lets later edits, deletions, and replies find it.
+//! twice, and lets later edits, deletions, reactions, and replies find it.
 
 use std::collections::HashMap;
 
@@ -10,19 +11,21 @@ use runelink_types::{
     UserRef,
     dm_channel::{DmChannel, DmChannelRole},
     message::{MessageContent, MessageId, MessageUpdate, NewMessage},
+    reaction::ReactionChange,
 };
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 
 use super::{
     Aci, Result, Signal,
-    cli::{Message, Text},
+    cli::{Message, Reaction, Text},
     conversations::{self, user_ref},
     markdown, shorten,
 };
 use crate::{
     auth::Authorization,
     error::{ApiError, ApiResult},
+    ops,
     queries::{
         self,
         signal::{Chat, MessageKey},
@@ -238,6 +241,77 @@ pub(super) async fn delete(
         }
     }
     Ok(())
+}
+
+/// Apply a reaction, unless this host doesn't have the message, such as one
+/// from before it had the account.
+pub(super) async fn react(
+    state: &AppState,
+    signal: &Signal,
+    aci: Aci,
+    reaction: Reaction,
+) -> Result<()> {
+    let Reaction {
+        chat, by, target, ..
+    } = reaction;
+    let Some(dm_channel) = conversations::find(state, &chat).await? else {
+        return Ok(());
+    };
+    let key = MessageKey {
+        dm_channel_id: dm_channel.id,
+        author_aci: target.author,
+        sent_at: target.sent_at,
+    };
+    let pool = &state.db_pool;
+    let Some(Some(message_id)) =
+        queries::signal::find_message(pool, key).await?
+    else {
+        return Ok(());
+    };
+    if by == aci {
+        // One from here can get to Signal before this gets here. If this is the
+        // later one, Signal then keeps the wrong one, which is rare.
+        let mut conn = pool.acquire().await.map_err(ApiError::from)?;
+        let is_latest = queries::signal::replace_reaction(
+            &mut conn,
+            message_id,
+            reaction.sent_at,
+        )
+        .await?;
+        if !is_latest {
+            return Ok(());
+        }
+    } else {
+        conversations::create_user(state, signal, aci, by).await?;
+    }
+    let emoji = ops::reactions::parse_any_emoji(&reaction.emoji);
+    let mut change = ReactionChange {
+        user_ref: user(state, signal, aci, by),
+        reacted: !reaction.is_removal && emoji.is_ok(),
+        emoji: emoji.unwrap_or_default().into(),
+    };
+    let set = async |change| {
+        state
+            .actors
+            .set_reaction(
+                dm_channel.text_channel_id,
+                message_id,
+                change,
+                Authorization::host(),
+            )
+            .await
+    };
+    let mut result = set(change.clone()).await;
+    if change.reacted && matches!(result, Err(ApiError::Conflict(_))) {
+        // There are too many different ones, but their earlier one is gone
+        change.reacted = false;
+        result = set(change).await;
+    }
+    match result {
+        // It was deleted
+        Err(ApiError::Conflict(_)) => Ok(()),
+        result => Ok(result.map(drop)?),
+    }
 }
 
 async fn create(

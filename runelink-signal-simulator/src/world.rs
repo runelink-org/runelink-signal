@@ -60,6 +60,17 @@ pub enum Action {
         from: String,
         text: String,
     },
+    /// React to the latest message with the text, in place of one's earlier
+    /// reaction
+    React {
+        from: String,
+        text: String,
+        emoji: String,
+        /// Take the reaction back instead
+        #[arg(long)]
+        #[serde(default)]
+        remove: bool,
+    },
     /// Start or stop typing
     Typing {
         from: String,
@@ -275,10 +286,22 @@ pub struct Message {
     pub quotes: Option<String>,
     pub attachments: Vec<String>,
     pub view_once: bool,
+    /// The emoji that each person reacted with, by their handles.
+    pub reactions: BTreeMap<String, String>,
     #[serde(skip)]
     pub quote: Option<Quote>,
     #[serde(skip)]
     pub mention: Option<String>,
+}
+
+impl Message {
+    /// Replace someone's reaction, or remove it.
+    pub fn react(&mut self, from: &str, emoji: Option<String>) {
+        match emoji {
+            Some(emoji) => self.reactions.insert(from.into(), emoji),
+            None => self.reactions.remove(from),
+        };
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -609,6 +632,7 @@ impl World {
                     quote,
                     attachments: attach,
                     view_once,
+                    reactions: BTreeMap::new(),
                     mention,
                 });
             }
@@ -643,6 +667,30 @@ impl World {
                 let now = self.now();
                 let data = shapes::delete(self, &message, &from, now);
                 if self.reaches_me(&message.chat) {
+                    self.deliver(shapes::data_envelope(
+                        self,
+                        &from,
+                        &message.chat,
+                        now,
+                        data,
+                    ));
+                }
+            }
+            Action::React {
+                from,
+                text,
+                emoji,
+                remove,
+            } => {
+                self.person(&from)?;
+                let index = self.message_index(&text)?;
+                let message = self.messages[index].clone();
+                self.messages[index]
+                    .react(&from, (!remove).then(|| emoji.clone()));
+                if self.reaches_me(&message.chat) {
+                    let now = self.now();
+                    let data =
+                        shapes::reaction(self, &message, &emoji, remove, now);
                     self.deliver(shapes::data_envelope(
                         self,
                         &from,

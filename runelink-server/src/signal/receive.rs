@@ -274,6 +274,9 @@ async fn apply(
             }
             Ok(())
         }
+        Event::Reaction(reaction) => {
+            messages::react(state, signal, aci, reaction).await
+        }
         Event::Read(read) => reading::read(state, signal, &read).await,
         Event::Typing { chat, who, stopped } => {
             // Someone who only starts a chat by typing has none yet

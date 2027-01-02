@@ -10,7 +10,7 @@ use runelink_types::{
 
 use crate::{host::TestHost, user::TestUser};
 
-async fn set_reaction(
+pub async fn set_reaction(
     user: &TestUser,
     message: &Message,
     emoji: &str,

@@ -197,6 +197,24 @@ impl Client {
         self.call_to_send("remoteDelete", chat, params).await
     }
 
+    /// React to a message as the person, which replaces their earlier reaction,
+    /// or remove the one they have.
+    pub async fn react(
+        &self,
+        aci: Aci,
+        chat: &Chat,
+        target: Target,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Outcome> {
+        let mut params = recipient(aci, chat);
+        params["emoji"] = json!(emoji);
+        params["targetAuthor"] = json!(target.author);
+        params["targetTimestamp"] = json!(target.sent_at);
+        params["remove"] = json!(remove);
+        self.call_to_send("sendReaction", chat, params).await
+    }
+
     /// Tell a chat that the person started typing there, or stopped.
     pub async fn send_typing(
         &self,

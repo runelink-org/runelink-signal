@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::time;
 
 use super::{Setup, wait_for};
-use crate::{host::TestHost, user::TestUser};
+use crate::{host::TestHost, reactions::set_reaction, user::TestUser};
 
 /// Another host with the same port, which is 7583 unless it is set, or with the
 /// same data directory.
@@ -587,6 +587,7 @@ async fn signal_messages_dont_wait_for_long() {
     time::sleep(Duration::from_secs(5)).await;
     setup.edit(&sent, "Brunch?").await;
     let late = setup.send(&ben, "Lunch now?").await;
+    set_reaction(&setup.me, &late, "👍", true).await.unwrap();
     setup
         .adapter
         .execute(
@@ -599,12 +600,54 @@ async fn signal_messages_dont_wait_for_long() {
     setup.send(&ben, "Dinner?").await;
     let notice = setup.notice(&late).await;
     assert!(notice.contains("waited for over an hour"), "{notice}");
+    set_reaction(&setup.me, &late, "👍", false).await.unwrap();
     let notice = setup.notice(&sent).await;
     assert!(notice.contains("waited for over a day"), "{notice}");
     signal.fault("online").await;
     signal.wait_for_message("Dinner?").await;
     for text in ["Lunch now?", "Brunch?"] {
         assert_eq!(signal.messages(text).await.len(), 0);
+    }
+}
+
+/// The person's latest reaction counts, wherever they made it, and whenever
+/// signal-cli can pass it on.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_keeps_the_latest_reaction() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    signal.say("ben", "One").await;
+    signal.say("ben", "Two").await;
+    let ben = setup.chat("Ben Sample").await;
+    let one = setup.wait_for_message(&ben, "One").await;
+    let two = setup.wait_for_message(&ben, "Two").await;
+
+    // The one from here is still waiting
+    signal.fault("slow_send").await;
+    setup.send(&ben, "Three").await;
+    set_reaction(&setup.me, &two, "🎉", true).await.unwrap();
+    signal.react("me", "Two", "😂", false).await;
+    setup
+        .wait_for_reactions(&ben, "Two", &[("😂", 1)], &["😂"])
+        .await;
+
+    // The one from the phone arrives late
+    signal.fault("offline").await;
+    signal.fault("crash").await;
+    time::sleep(Duration::from_secs(5)).await;
+    signal.react("me", "One", "😂", false).await;
+    for emoji in ["👍", "🎉"] {
+        set_reaction(&setup.me, &one, emoji, true).await.unwrap();
+    }
+    signal.fault("online").await;
+    setup.send(&ben, "Four").await;
+    signal.wait_for_message("Four").await;
+    for (text, emoji) in [("One", "🎉"), ("Two", "😂")] {
+        signal.wait_for_reaction(text, Some(emoji)).await;
+        setup
+            .wait_for_reactions(&ben, text, &[(emoji, 1)], &[emoji])
+            .await;
     }
 }
 

@@ -164,7 +164,7 @@ pub(super) fn spawn(
                     )
                     .await;
                     let _ = reply.send(result.map(|(reactions, changed)| {
-                        if changed {
+                        for change in changed {
                             changed_reactions.add(message_id, change);
                         }
                         ChannelOutput::Reactions(reactions)

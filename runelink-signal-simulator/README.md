@@ -23,6 +23,7 @@ signal-simulator act say cara "Who is in?" --to Climbing
 signal-simulator act say me "From my phone" --to ben --quote "Hi there"
 signal-simulator act say eve "Look" --to Climbing --attach image/jpeg
 signal-simulator act edit ben "Hi there" "Hello there"
+signal-simulator act react me "Hello there" 👍
 signal-simulator act delete ben "Hello there"
 signal-simulator act timer ben 60
 signal-simulator act change-safety-number ben
@@ -64,6 +65,7 @@ Everything here comes from the source and the JSON schemas of signal-cli 0.14.11
 - [ ] Envelopes always have `sourceUuid`, except for sealed ones that can't be decrypted, and those of the person's phone are a `syncMessage` with a `sentMessage`, whose `destinationUuid` is missing in groups.
 - [ ] An edit names the time of the version it replaces, not of the first one, and is an `editMessage` inside `sentMessage` when the phone sent it.
 - [ ] A deletion names the time of the latest version.
+- [ ] A reaction names the time of any version of the message, and replaces the person's earlier one. Taking one back is a reaction with `isRemove`.
 - [ ] An admin's deletion of someone else's message is an `adminDelete`.
 - [ ] Group changes arrive with `groupInfo.type` as `UPDATE`, and `listGroups` already has the change by then. So does `listContacts` for a changed timer.
 - [ ] Changed contacts arrive as a `syncMessage` with a `type`.
@@ -76,7 +78,7 @@ Everything here comes from the source and the JSON schemas of signal-cli 0.14.11
 ### Sending
 
 - [ ] `send` takes a `timestamp` in the past, and that names the message for everyone.
-- [ ] `editTimestamp` and `targetTimestamp` take the time of the latest version.
+- [ ] `editTimestamp` and `targetTimestamp` take the time of the latest version, also for `sendReaction`.
 - [ ] An edit keeps the quote only if it is sent again.
 - [ ] Results have one entry for each recipient, without the person's own devices.
 - [ ] If nobody got it, the command fails with the results in `error.data.response`: code -4 if no key was trusted, -5 if all were rate limited, and otherwise -1, even for network failures.

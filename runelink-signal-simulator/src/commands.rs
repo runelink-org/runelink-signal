@@ -74,7 +74,11 @@ impl World {
     pub fn run(&mut self, method: &str, params: Value) -> Outcome {
         let sends = matches!(
             method,
-            "send" | "remoteDelete" | "updateGroup" | "quitGroup"
+            "send"
+                | "remoteDelete"
+                | "sendReaction"
+                | "updateGroup"
+                | "quitGroup"
         );
         let fault = if !sends {
             None
@@ -132,6 +136,7 @@ impl World {
             }
             "send" => self.send(parse(params)?, fault),
             "remoteDelete" => self.remote_delete(parse(params)?, fault),
+            "sendReaction" => self.send_reaction(parse(params)?, fault),
             "trust" => self.trust(parse(params)?),
             "sendTyping" => self.send_typing(parse(params)?),
             "updateGroup" => self.update_group(parse(params)?, fault),
@@ -348,6 +353,7 @@ impl World {
             quote,
             attachments: Vec::new(),
             view_once: false,
+            reactions: BTreeMap::new(),
             mention: None,
         });
         result
@@ -366,6 +372,33 @@ impl World {
             && let Some(index) = self.sent_at(ME, params.target_timestamp)
         {
             self.messages[index].deleted = true;
+        }
+        result
+    }
+
+    fn send_reaction(
+        &mut self,
+        params: SendReaction,
+        fault: Option<Fault>,
+    ) -> CommandResult {
+        let chat = self.chat_of(&params.target)?;
+        self.check_may_send(&chat)?;
+        let author = self
+            .person_by_aci(&params.target_author)
+            .ok_or_else(|| Failure::user("Unknown target author"))?
+            .handle
+            .clone();
+        let chat = self.redirected(chat);
+        let now = self.now();
+        let (result, reached) = self.sent(&chat, now, fault);
+        // People's apps ignore reactions to what they don't have
+        if reached
+            && let Some(index) = self.sent_at(&author, params.target_timestamp)
+            && self.messages[index].chat == chat
+            && !self.messages[index].deleted
+        {
+            let emoji = (!params.remove).then_some(params.emoji);
+            self.messages[index].react(ME, emoji);
         }
         result
     }
@@ -542,6 +575,18 @@ struct RemoteDelete {
     #[serde(flatten)]
     target: Target,
     target_timestamp: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendReaction {
+    #[serde(flatten)]
+    target: Target,
+    emoji: String,
+    target_author: String,
+    target_timestamp: i64,
+    #[serde(default)]
+    remove: bool,
 }
 
 #[derive(Deserialize)]

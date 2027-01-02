@@ -21,7 +21,7 @@ use runelink_types::{
 use serde_json::{Value, json};
 use tokio::time::{self, Instant};
 
-use crate::{TIMEOUT, host::TestHost, user::TestUser};
+use crate::{TIMEOUT, host::TestHost, reactions::set_reaction, user::TestUser};
 
 mod safety;
 
@@ -97,6 +97,23 @@ impl Signal {
     async fn wait_for_message(&self, text: &str) -> Value {
         wait_for(&format!("{text} in Signal"), async || {
             self.messages(text).await.pop()
+        })
+        .await
+    }
+
+    async fn react(&self, from: &str, text: &str, emoji: &str, remove: bool) {
+        self.act(json!({
+            "action": "react", "from": from, "text": text, "emoji": emoji,
+            "remove": remove,
+        }))
+        .await;
+    }
+
+    /// Waits until the person's reaction to a message is this one.
+    async fn wait_for_reaction(&self, text: &str, emoji: Option<&str>) {
+        wait_for(&format!("the reaction {emoji:?} in Signal"), async || {
+            let message = self.messages(text).await.pop()?;
+            (message["reactions"]["me"].as_str() == emoji).then_some(())
         })
         .await
     }
@@ -304,6 +321,26 @@ impl Setup {
             messages
                 .into_iter()
                 .find(|message| message.content.body() == Some(text))
+        })
+        .await
+    }
+
+    /// Waits until a message has exactly these emoji with this many reactions,
+    /// and the person's own.
+    async fn wait_for_reactions(
+        &self,
+        chat: &DmChannel,
+        text: &str,
+        counts: &[(&str, u32)],
+        own: &[&str],
+    ) {
+        wait_for(&format!("the reactions {counts:?}"), async || {
+            let message = self.wait_for_message(chat, text).await;
+            let reactions = message.reactions?;
+            let stored = reactions.counts.iter();
+            let stored = stored.map(|c| (c.emoji.as_str(), c.count));
+            (stored.eq(counts.iter().copied()) && reactions.own == own)
+                .then_some(())
         })
         .await
     }
@@ -973,4 +1010,82 @@ async fn groups_are_changed_in_signal() {
     assert_eq!(members, json!({ "ben": true }));
     let dm_channels = setup.me.dm_channels().await;
     assert!(dm_channels.iter().all(|dm| dm.dm_channel.id != group.id));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_reactions_go_both_ways() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    let climbing = setup.chat("Climbing").await;
+    signal
+        .act(json!({
+            "action": "say", "from": "ben", "to": "Climbing", "text": "In?",
+        }))
+        .await;
+    signal
+        .act(json!({
+            "action": "edit", "from": "ben", "old": "In?", "new": "Who?",
+        }))
+        .await;
+    let who = setup.wait_for_message(&climbing, "Who?").await;
+
+    // In Signal, another reaction of someone replaces theirs
+    signal.react("cara", "Who?", "👍", false).await;
+    signal.react("eve", "Who?", "👍", false).await;
+    signal.react("me", "Who?", "😂", false).await;
+    let counts = [("👍", 2), ("😂", 1)];
+    setup
+        .wait_for_reactions(&climbing, "Who?", &counts, &["😂"])
+        .await;
+    signal.react("cara", "Who?", "❤", false).await;
+    // Newer than any emoji that this host knows
+    signal.react("eve", "Who?", "\u{1faff}", false).await;
+    let counts = [("😂", 1), ("❤️", 1), ("\u{1faff}", 1)];
+    setup
+        .wait_for_reactions(&climbing, "Who?", &counts, &["😂"])
+        .await;
+    // That is gone, even if what replaces it can't be shown
+    signal.react("eve", "Who?", "Not an emoji", false).await;
+    let counts = [("😂", 1), ("❤️", 1)];
+    setup
+        .wait_for_reactions(&climbing, "Who?", &counts, &["😂"])
+        .await;
+
+    // So does one from here
+    let reactions = set_reaction(&setup.me, &who, "🎉", true).await.unwrap();
+    assert_eq!(reactions.own, ["🎉"]);
+    signal.wait_for_reaction("Who?", Some("🎉")).await;
+    // Taking back the one that is gone changes nothing
+    set_reaction(&setup.me, &who, "😂", false).await.unwrap();
+    let counts = [("❤️", 1), ("🎉", 1)];
+    setup
+        .wait_for_reactions(&climbing, "Who?", &counts, &["🎉"])
+        .await;
+    signal.react("me", "Who?", "🎉", true).await;
+    setup
+        .wait_for_reactions(&climbing, "Who?", &[("❤️", 1)], &[])
+        .await;
+
+    // To one's own message, which waits for it to be sent
+    signal.fault("slow_send").await;
+    let mine = setup.send(&climbing, "Me").await;
+    set_reaction(&setup.me, &mine, "👍", true).await.unwrap();
+    signal.wait_for_reaction("Me", Some("👍")).await;
+    set_reaction(&setup.me, &mine, "👍", false).await.unwrap();
+    signal.wait_for_reaction("Me", None).await;
+
+    signal.fault("network_failure").await;
+    set_reaction(&setup.me, &mine, "👍", true).await.unwrap();
+    let notice = setup
+        .wait_for_message(
+            &climbing,
+            "Your reaction to this message may not have been sent. Check on \
+             your phone before you try again.",
+        )
+        .await;
+    // Which only this host has
+    set_reaction(&setup.me, &notice, "👍", true)
+        .await
+        .unwrap_err();
 }

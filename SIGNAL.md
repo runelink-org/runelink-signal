@@ -22,8 +22,9 @@ Agents and apps that are connected to your RuneLink account can read and send to
 - **Contacts** are users of this host with the names from your phone. People you haven't saved have the name they chose themselves, followed by "(unsaved)", as they can call themselves anything. Nobody can log in as contacts, and their phone numbers are never stored here. The user `signal` tells you when something needs your attention.
 - **Your own messages** are yours, whether you send them here or on your phone. "Note to Self" is a chat with a user of that name.
 - **Edits, deletions, and replies** work both ways, within Signal's limits: messages can be edited ten times, and edited or deleted for a day. A reply to a message that this host doesn't have quotes what the reply says it was, marked as not found, since that can be made up. A message from your phone that shows more here than Signal has, such as the name you gave someone, can only be edited on your phone.
+- **Reactions** work both ways, with any emoji. As in Signal, everyone has one reaction to a message, so another one replaces it. Clients may only offer some emoji to react with. A message can have 20 different ones here, and a reaction that arrives before its message, such as while you have to confirm a new safety number, is missing.
 - **Text** from others shows exactly as they wrote it, without any formatting. Your own Markdown is sent as you typed it.
-- **Photos, videos, files, stickers, polls**, and other things that can't be shown are only mentioned, such as `[Photo: open Signal to view it]`. signal-cli is told to never download them, view-once media included, though it could in the rare case that it starts while Signal can't be reached and is asked for the account right when that changes. Files can't be sent from here yet, and are refused. Reactions, receipts, stories, and calls are left out, and text over 2 KB is cut.
+- **Photos, videos, files, stickers, polls**, and other things that can't be shown are only mentioned, such as `[Photo: open Signal to view it]`. signal-cli is told to never download them, view-once media included, though it could in the rare case that it starts while Signal can't be reached and is asked for the account right when that changes. Files can't be sent from here yet, and are refused. Receipts, stories, and calls are left out, and text over 2 KB is cut.
 - **Disappearing messages** are deleted here when their time is over, counted from when they arrive or are sent here. A short one can be gone before you see it, but your phone still has it.
 - **Reading** a message on your phone marks it as read here, but not the other way around. **Typing** shows both ways.
 - **Starting a chat** with a contact only works on this host, such as with `rune dm create --user <CONTACT> --target-host <THIS HOST>`. Clients that create DM channels on your home host, such as the web client, get an error, since other hosts can't reach your contacts.
@@ -31,7 +32,7 @@ Agents and apps that are connected to your RuneLink account can read and send to
 
 ### When something isn't sent
 
-Messages are sent in the background. If one wasn't sent, `signal` replies to it with the reason. If the connection broke in the middle, nobody can know whether it was sent, so it isn't sent again, and `signal` asks you to check on your phone. A message that couldn't be sent for an hour, such as while signal-cli is down, isn't sent anymore, and nor is an edit or a deletion after a day.
+Messages are sent in the background. If one wasn't sent, `signal` replies to it with the reason. If the connection broke in the middle, nobody can know whether it was sent, so it isn't sent again, and `signal` asks you to check on your phone. A message that couldn't be sent for an hour, such as while signal-cli is down, isn't sent anymore, and nor is an edit, a deletion, or a reaction after a day.
 
 **When a contact's safety number changes**, nothing is sent to them, and what they write waits, until you confirm the new one. Your phone can also do that by itself, such as when you go on writing there, and signal-cli then follows it. Otherwise, `signal` tells you in the chat with them. It mostly means that they have a new phone, but it could also be someone who pretends to be them, so compare the number on your phone or ask them in person. To go on, reply `trust` to that very message, as anything else is a message to them. What they wrote then arrives, if it isn't older than two weeks. In a group, the others still get your messages.
 
@@ -81,7 +82,7 @@ To try it without an account, run `make signal-demo`, which [simulates Signal](r
 2. Set it up as above. For this, your home host must not use `allowed_users`.
 3. Check `user`, and that `curl https://your-host/ping` answers, before you run `link-signal`.
 4. Take one contact and one small group, who all know about the test. Before you send anything, compare names, members, and admins with the phone.
-5. Send text, replies, edits, deletions, and disappearing messages both ways, and check each on the phone.
+5. Send text, replies, reactions, edits, deletions, and disappearing messages both ways, and check each on the phone.
 6. Stop the host, send something from the phone, and start the host again.
 7. Have the contact install Signal again. Sending should then wait for `trust`.
 8. Optionally, change a group last: create one here, rename it, add and remove someone, make them an admin and no admin again, and leave it. Compare each step with the phone.

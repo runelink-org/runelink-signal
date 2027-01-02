@@ -43,6 +43,7 @@ pub enum Event {
         author: Aci,
         target_sent_at: i64,
     },
+    Reaction(Reaction),
     /// The person read these on their phone.
     Read(Vec<Target>),
     Typing {
@@ -51,6 +52,18 @@ pub enum Event {
         /// Whether they stopped.
         stopped: bool,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reaction {
+    pub chat: Chat,
+    pub by: Aci,
+    pub target: Target,
+    pub emoji: String,
+    /// Whether it is taken back, rather than replacing an earlier one.
+    pub is_removal: bool,
+    /// In Unix milliseconds.
+    pub sent_at: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -226,6 +239,7 @@ struct DataMessage {
     #[serde(default)]
     contacts: Vec<Present>,
     poll_create: Option<Present>,
+    reaction: Option<JsonReaction>,
     remote_delete: Option<RemoteDelete>,
     admin_delete: Option<AdminDelete>,
     group_info: Option<GroupInfo>,
@@ -255,6 +269,15 @@ struct Attachment {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct JsonReaction {
+    emoji: String,
+    target_author_uuid: Option<Aci>,
+    target_sent_timestamp: i64,
+    is_remove: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RemoteDelete {
     target_timestamp: i64,
 }
@@ -275,7 +298,7 @@ struct GroupInfo {
 }
 
 /// What an event says, or nothing if it isn't understood or has no use here,
-/// such as reactions and calls. It is for the account with this ID.
+/// such as calls. It is for the account with this ID.
 pub(super) fn parse(data: &str, own: Aci) -> Option<Event> {
     match serde_json::from_str::<Received>(data) {
         Ok(received) => {
@@ -383,6 +406,19 @@ impl DataMessage {
         let Some(chat) = self.chat(other) else {
             return Some(Event::Unaddressed);
         };
+        if let Some(reaction) = self.reaction {
+            return Some(Event::Reaction(Reaction {
+                chat,
+                by: source,
+                target: Target {
+                    author: reaction.target_author_uuid?,
+                    sent_at: reaction.target_sent_timestamp,
+                },
+                emoji: reaction.emoji,
+                is_removal: reaction.is_remove,
+                sent_at: self.timestamp,
+            }));
+        }
         if let Some(delete) = self.remote_delete {
             return Some(Event::Delete {
                 chat,
@@ -402,7 +438,7 @@ impl DataMessage {
         self.into_message(chat, source).map(Event::Message)
     }
 
-    /// Nothing if there is nothing to show, such as for a reaction.
+    /// Nothing if there is nothing to show, such as for a call in a group.
     fn into_message(self, chat: Chat, author: Aci) -> Option<Message> {
         let placeholders = self.placeholders();
         let body = self.message.unwrap_or_default();

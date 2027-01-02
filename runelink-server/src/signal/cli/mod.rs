@@ -15,7 +15,7 @@ use tokio::{
     time,
 };
 
-pub use envelope::{Event, Message, Text};
+pub use envelope::{Event, Message, Reaction, Text};
 pub use events::{Events, count_missed};
 pub use groups::GroupUpdate;
 pub use process::{Process, run as run_process};
