@@ -10,6 +10,10 @@ use crate::{
     signal::{Aci, markdown},
 };
 
+/// The most bytes of text that fit in a message itself. Longer text is attached
+/// too, and signal-cli then gives all of it, unless it couldn't download that.
+const MAX_TEXT_BYTES: usize = 2048;
+
 /// The character that stands for a mention in a message's text.
 const MENTION: char = '\u{fffc}';
 
@@ -75,9 +79,24 @@ pub struct Message {
     pub text: Text,
     /// Lines that stand for what can only be seen in Signal.
     pub placeholders: Vec<&'static str>,
+    pub files: Vec<File>,
+    /// The IDs of view-once media, which signal-cli downloaded too.
+    pub view_once: Vec<String>,
     pub quote: Option<Quote>,
     /// After how many seconds it disappears, or 0 if it doesn't.
     pub expires_in: i32,
+}
+
+/// A file that came with a message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct File {
+    /// What signal-cli stores it as.
+    pub id: Option<String>,
+    /// What the sender calls it, or what it is.
+    pub name: String,
+    pub content_type: String,
+    /// The line that stands for it if it can't be shown.
+    pub placeholder: &'static str,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -262,6 +281,8 @@ struct JsonQuote {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Attachment {
+    id: Option<String>,
+    filename: Option<String>,
     content_type: Option<String>,
     #[serde(default)]
     is_voice_note: bool,
@@ -442,7 +463,15 @@ impl DataMessage {
     fn into_message(self, chat: Chat, author: Aci) -> Option<Message> {
         let placeholders = self.placeholders();
         let body = self.message.unwrap_or_default();
-        if body.trim().is_empty() && placeholders.is_empty() {
+        let attachments = self.attachments.into_iter();
+        let (files, view_once) = if self.view_once {
+            (Vec::new(), attachments.filter_map(|it| it.id).collect())
+        } else {
+            let files = attachments.filter_map(Attachment::into_file);
+            (files.collect::<Vec<_>>(), Vec::new())
+        };
+        if body.trim().is_empty() && placeholders.is_empty() && files.is_empty()
+        {
             return None;
         }
         Some(Message {
@@ -454,6 +483,8 @@ impl DataMessage {
                 mentions: self.mentions,
             },
             placeholders,
+            files,
+            view_once,
             quote: self.quote.and_then(|quote| {
                 Some(Quote {
                     author: quote.author_uuid?,
@@ -469,15 +500,20 @@ impl DataMessage {
     }
 
     fn placeholders(&self) -> Vec<&'static str> {
-        let attachments = if self.view_once {
-            vec!["[View-once media: open Signal on your phone to view it]"]
-        } else {
-            self.attachments
-                .iter()
-                .map(Attachment::placeholder)
-                .collect()
-        };
-        let others = [
+        let is_cut = self.attachments.iter().any(Attachment::is_long_text)
+            && self
+                .message
+                .as_ref()
+                .is_none_or(|it| it.len() <= MAX_TEXT_BYTES);
+        let lines = [
+            (
+                self.view_once,
+                "[View-once media: open Signal on your phone to view it]",
+            ),
+            (
+                is_cut,
+                "[This message is longer: open Signal to read all of it]",
+            ),
             (self.sticker.is_some(), "[Sticker: open Signal to view it]"),
             (self.payment.is_some(), "[Payment: open Signal to view it]"),
             (
@@ -486,30 +522,49 @@ impl DataMessage {
             ),
             (self.poll_create.is_some(), "[Poll: open Signal to view it]"),
         ];
-        let others = others
+        lines
             .into_iter()
-            .filter_map(|(is_there, line)| is_there.then_some(line));
-        attachments.into_iter().chain(others).collect()
+            .filter_map(|(is_there, line)| is_there.then_some(line))
+            .collect()
     }
 }
 
 impl Attachment {
-    fn placeholder(&self) -> &'static str {
-        let content_type = self.content_type.as_deref().unwrap_or_default();
-        let kind = content_type.split('/').next().unwrap_or_default();
-        match kind {
-            // Text over 2 KB is cut, and all of it attached
-            _ if content_type == "text/x-signal-plain" => {
-                "[This message is longer: open Signal to read all of it]"
-            }
-            "image" => "[Photo: open Signal to view it]",
-            "video" => "[Video: open Signal to view it]",
-            "audio" if self.is_voice_note => {
-                "[Voice message: open Signal to play it]"
-            }
-            "audio" => "[Audio: open Signal to play it]",
-            _ => "[File: open Signal to view it]",
+    /// Whether it has all of a text that is too long for the message itself.
+    fn is_long_text(&self) -> bool {
+        self.content_type.as_deref() == Some("text/x-signal-plain")
+    }
+
+    fn into_file(self) -> Option<File> {
+        if self.is_long_text() {
+            return None;
         }
+        let content_type = self.content_type.unwrap_or_default();
+        let kind = content_type.split('/').next().unwrap_or_default();
+        let (kind_name, placeholder) = match kind {
+            "image" => ("photo", "[Photo: open Signal to view it]"),
+            "video" => ("video", "[Video: open Signal to view it]"),
+            "audio" if self.is_voice_note => {
+                ("voice message", "[Voice message: open Signal to play it]")
+            }
+            "audio" => ("audio", "[Audio: open Signal to play it]"),
+            _ => ("file", "[File: open Signal to view it]"),
+        };
+        // Photos have no name, but signal-cli knows what theirs should end in
+        let id = self.id;
+        let name = self.filename.filter(|it| !it.is_empty());
+        let name = name.unwrap_or_else(|| {
+            let end = id.as_deref().and_then(|id| id.rsplit_once('.'));
+            end.map_or(kind_name.into(), |(_, end)| {
+                format!("{kind_name}.{end}")
+            })
+        });
+        Some(File {
+            id,
+            name,
+            content_type,
+            placeholder,
+        })
     }
 }
 

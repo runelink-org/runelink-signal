@@ -1,6 +1,6 @@
 //! Sending with signal-cli.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,8 +11,10 @@ use crate::{
     signal::Aci,
 };
 
-/// Sending to a large group takes a while.
+/// Sending to a large group takes a while, not counting files.
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+/// The slowest that files may be sent, in bytes per second.
+const MIN_UPLOAD_SPEED: u64 = 100_000;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// signal-cli's codes for commands that it surely didn't carry out: mistakes,
@@ -28,6 +30,9 @@ const RATE_LIMITED: i64 = -5;
 pub struct NewText<'a> {
     pub chat: &'a Chat,
     pub text: &'a str,
+    /// Files to send along, which signal-cli reads.
+    pub files: &'a [PathBuf],
+    pub file_bytes: u64,
     /// The message it replies to.
     pub quote: Option<Target>,
     pub version: Version,
@@ -156,6 +161,10 @@ impl RpcError {
             None if self.code == RATE_LIMITED => {
                 Outcome::Refused(RATE_LIMIT_REASON)
             }
+            // It uploads them all before it sends anything
+            None if self.message.contains("(AttachmentInvalidException)") => {
+                Outcome::Refused("its files couldn't be uploaded")
+            }
             None if REFUSALS.contains(&self.code) => {
                 Outcome::Refused("Signal refused it")
             }
@@ -168,6 +177,9 @@ impl Client {
     pub async fn send(&self, aci: Aci, new: NewText<'_>) -> Result<Outcome> {
         let mut params = recipient(aci, new.chat);
         params["message"] = json!(new.text);
+        if !new.files.is_empty() {
+            params["attachments"] = json!(new.files);
+        }
         match new.version {
             Version::First { sent_at } => {
                 params["timestamp"] = json!(sent_at);
@@ -182,7 +194,9 @@ impl Client {
             params["quoteAuthor"] = json!(quoted.author);
             params["quoteTimestamp"] = json!(quoted.sent_at);
         }
-        self.call_to_send("send", new.chat, params).await
+        let timeout = SEND_TIMEOUT
+            + Duration::from_secs(new.file_bytes / MIN_UPLOAD_SPEED);
+        self.call_to_send("send", new.chat, params, timeout).await
     }
 
     /// Delete a message of the person for everyone.
@@ -194,7 +208,8 @@ impl Client {
     ) -> Result<Outcome> {
         let mut params = recipient(aci, chat);
         params["targetTimestamp"] = json!(sent_at);
-        self.call_to_send("remoteDelete", chat, params).await
+        self.call_to_send("remoteDelete", chat, params, SEND_TIMEOUT)
+            .await
     }
 
     /// React to a message as the person, which replaces their earlier reaction,
@@ -212,7 +227,8 @@ impl Client {
         params["targetAuthor"] = json!(target.author);
         params["targetTimestamp"] = json!(target.sent_at);
         params["remove"] = json!(remove);
-        self.call_to_send("sendReaction", chat, params).await
+        self.call_to_send("sendReaction", chat, params, SEND_TIMEOUT)
+            .await
     }
 
     /// Tell a chat that the person started typing there, or stopped.
@@ -235,11 +251,9 @@ impl Client {
         method: &str,
         chat: &Chat,
         params: Value,
+        timeout: Duration,
     ) -> Result<Outcome> {
-        match self
-            .call::<SendResponse>(method, params, SEND_TIMEOUT)
-            .await
-        {
+        match self.call::<SendResponse>(method, params, timeout).await {
             Ok(response) => Ok(response.into_outcome(chat)),
             Err(Error::Refused(error)) => Ok(error.into_outcome(chat)),
             Err(error @ Error::Unreachable(_)) => Err(error),

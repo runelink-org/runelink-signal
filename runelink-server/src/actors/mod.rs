@@ -1648,6 +1648,10 @@ mod tests {
             unimplemented!()
         }
 
+        async fn copy_to(&self, _: &Asset, _: &Path) -> ApiResult<()> {
+            unimplemented!()
+        }
+
         async fn size(&self, _: AssetId) -> ApiResult<Option<u64>> {
             unimplemented!()
         }

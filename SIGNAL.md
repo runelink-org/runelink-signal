@@ -8,7 +8,7 @@ This lets a RuneLink host show one person's Signal chats, linked to their accoun
 
 **Signal's encryption ends at this host.** Once you link your account:
 
-- This host stores your messages from then on, including what others send you.
+- This host stores your messages and files from then on, including what others send you.
 - **Your home host can read them too, and write as you**, even if you run this host yourself, because everything you see and do in a client passes through your home host. If your account is on `runelink.chat`, whoever runs `runelink.chat` can read your Signal messages, send messages to anyone you know in Signal, and change your groups.
 - The people you write with don't notice any of this. They only see their messages as delivered once this host has them, also while your phone is off.
 - Whoever gets into the `data_dir`, or your RuneLink account, can read new messages and send as you.
@@ -21,10 +21,11 @@ Agents and apps that are connected to your RuneLink account can read and send to
 - **Chats** are DM channels on this host. A one-to-one chat appears with its first message after linking, whoever sends it, and groups appear right away. There is no history from before.
 - **Contacts** are users of this host with the names from your phone. People you haven't saved have the name they chose themselves, followed by "(unsaved)", as they can call themselves anything. Nobody can log in as contacts, and their phone numbers are never stored here. The user `signal` tells you when something needs your attention.
 - **Your own messages** are yours, whether you send them here or on your phone. "Note to Self" is a chat with a user of that name.
-- **Edits, deletions, and replies** work both ways, within Signal's limits: messages can be edited ten times, and edited or deleted for a day. A reply to a message that this host doesn't have quotes what the reply says it was, marked as not found, since that can be made up. A message from your phone that shows more here than Signal has, such as the name you gave someone, can only be edited on your phone.
+- **Edits, deletions, and replies** work both ways, within Signal's limits: messages can be edited ten times, and edited or deleted for a day. A reply to a message that this host doesn't have quotes what the reply says it was, marked as not found, since that can be made up. Messages with files, and those from your phone that show more here than Signal has, such as the name you gave someone, can only be edited on your phone.
 - **Reactions** work both ways, with any emoji. As in Signal, everyone has one reaction to a message, so another one replaces it. Clients may only offer some emoji to react with. A message can have 20 different ones here, and a reaction that arrives before its message, such as while you have to confirm a new safety number, is missing.
 - **Text** from others shows exactly as they wrote it, without any formatting. Your own Markdown is sent as you typed it.
-- **Photos, videos, files, stickers, polls**, and other things that can't be shown are only mentioned, such as `[Photo: open Signal to view it]`. signal-cli is told to never download them, view-once media included, though it could in the rare case that it starts while Signal can't be reached and is asked for the account right when that changes. Files can't be sent from here yet, and are refused. Receipts, stories, and calls are left out, and text over 2 KB is cut.
+- **Photos, videos, voice messages, and files** work both ways, with up to 100 MiB in total for a message from here. What others send is stored like any upload to this host, with the same limits: `max_asset_bytes` for each, and `max_daily_upload_bytes` for what each person sends within a day. A file that is over them, or that signal-cli couldn't download, is only mentioned, such as `[Photo: open Signal to view it]`, and so are those after the first ten of a message.
+- **View-once media, stickers, polls**, and other things that can't be shown are only mentioned too. signal-cli still downloads view-once media, and this host deletes that as soon as it has the message. Receipts, stories, and calls are left out.
 - **Disappearing messages** are deleted here when their time is over, counted from when they arrive or are sent here. A short one can be gone before you see it, but your phone still has it.
 - **Reading** a message on your phone marks it as read here, but not the other way around. **Typing** shows both ways.
 - **Starting a chat** with a contact only works on this host, such as with `rune dm create --user <CONTACT> --target-host <THIS HOST>`. Clients that create DM channels on your home host, such as the web client, get an error, since other hosts can't reach your contacts.
@@ -45,7 +46,7 @@ You need Postgres, a public host name with HTTPS, or another port of one, and an
 1. Install [signal-cli](https://github.com/AsamK/signal-cli/releases). Its normal release needs Java. The adapter is written for 0.14.11, and warns about other versions. Signal changes over time, so keep it up to date.
 2. Build the host with `cargo build --release -p runelink-server`, which creates `target/release/runelink-server`.
 3. Create a database that nothing else uses, such as with `createdb runelink_signal`. The host creates its tables itself.
-4. Copy the config with `install -m 600 runelink-server/config.example.toml config.toml`, so that only your own user of the machine can read it, and create the `key_dir` with `mkdir -m 700`. They hold the password of the database and the host's identity. The `data_dir`, which the host creates, holds your Signal account, and the database your messages, so nobody else should have access to those either.
+4. Copy the config with `install -m 600 runelink-server/config.example.toml config.toml`, so that only your own user of the machine can read it, and create the `key_dir` with `mkdir -m 700`. They hold the password of the database and the host's identity. The `data_dir`, which the host creates, holds your Signal account, the database your messages, and the `asset_dir` your files, so nobody else should have access to those either.
 5. In the config, set `public_host`, `public_port`, `database_url`, and `key_dir`, and **change** the line `secure = false` to `secure = true`. A second line for it isn't valid. Uncomment `bind_host` and `bind_port`, and set them to where only the proxy of the next step connects:
 
     ```toml
@@ -70,9 +71,10 @@ Only `user` can use the host. Everyone else is refused, on other hosts too. The 
 - **Run it on a machine that only you use.** signal-cli listens on a port of the machine (`port`, 7583 by default) that asks for no password, so every user and program there can read and send as you.
 - **Keep it running.** Signal holds messages for a device that is away, but unlinks it after about 45 days, and also if the phone isn't used for long.
 - **When your account can't be used**, `signal` tells you, and nothing can be sent. If this host is no longer under your phone's linked devices, run `link-signal` again to go on. Your chats stay. Messages from in between only stay on your phone.
-- **Back up the database**, encrypted, and not for long, since backups also keep messages that disappear. Don't restore an old copy of the `data_dir`. Link again instead.
+- **Back up the database and the `asset_dir`**, encrypted, and not for long, since backups also keep messages that disappear. Don't restore an old copy of the `data_dir`. Link again instead.
+- **Watch the disk.** signal-cli downloads everything that anyone sends, up to 150 MiB each, before this host can check any limit, and this host deletes those copies after 10 to 20 minutes. So someone could fill the disk, and it is best if the `data_dir` is on another one than the database.
 - **Messages can get lost** if signal-cli stops right after it receives them. Your phone still has them.
-- **To stop for good**, remove the device on your phone, stop the host, and delete the `data_dir`, the database, and its backups. Deleting your RuneLink account isn't enough, and doesn't leave any groups in Signal.
+- **To stop for good**, remove the device on your phone, stop the host, and delete the `data_dir`, the `asset_dir`, the database, and the backups. Deleting your RuneLink account isn't enough, and doesn't leave any groups in Signal.
 
 To try it without an account, run `make signal-demo`, which [simulates Signal](runelink-signal-simulator/README.md#demo).
 
@@ -82,11 +84,11 @@ To try it without an account, run `make signal-demo`, which [simulates Signal](r
 2. Set it up as above. For this, your home host must not use `allowed_users`.
 3. Check `user`, and that `curl https://your-host/ping` answers, before you run `link-signal`.
 4. Take one contact and one small group, who all know about the test. Before you send anything, compare names, members, and admins with the phone.
-5. Send text, replies, reactions, edits, deletions, and disappearing messages both ways, and check each on the phone.
+5. Send text, replies, reactions, photos, files, edits, deletions, and disappearing messages both ways, and check each on the phone.
 6. Stop the host, send something from the phone, and start the host again.
 7. Have the contact install Signal again. Sending should then wait for `trust`.
 8. Optionally, change a group last: create one here, rename it, add and remove someone, make them an admin and no admin again, and leave it. Compare each step with the phone.
-9. To finish, remove the linked device on the phone, and then delete the `data_dir` and the database.
+9. To finish, remove the linked device on the phone, and then delete the `data_dir`, the `asset_dir`, and the database.
 
 Only this can show a few things, so look out for them:
 
@@ -94,7 +96,9 @@ Only this can show a few things, so look out for them:
 - Whether messages that were held arrive right after the phone confirms a new safety number. They may only do so once signal-cli's event stream is connected again, such as after restarting the host.
 - What signal-cli says when a phone number has a new owner.
 - Whether messages that can't be decrypted arrive without a sender.
-- Whether the first messages after linking arrive, and whether anything is downloaded after starting offline.
+- Whether the first messages after linking arrive.
+- Whether other messages still arrive while a large file is sent or received, and whether the `attachments` in the `data_dir` are gone soon after.
+- Whether photos from here show as photos in Signal, and voice messages from Signal play here.
 - What Signal does when a group's only admin stops being one.
 - How soon new names and blocked contacts show here. It should take ten minutes at most.
 

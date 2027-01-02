@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use axum::body::Body;
 use runelink_types::{
     asset::{
         Asset, AssetId, AssetRef, AssetStoreLimits, AssetStoreLimitsUpdate,
@@ -16,7 +17,7 @@ use runelink_types::{
     ws::{ClientWsUpdate, FederationWsReply, FederationWsRequest},
 };
 use sqlx::PgConnection;
-use tokio::time::timeout;
+use tokio::{fs::File, time::timeout};
 
 use super::federation;
 use crate::{
@@ -43,26 +44,9 @@ pub async fn create(
 ) -> ApiResult<AssetUpload> {
     match state.config.locality(&text_channel_ref.host) {
         Locality::Local => {
-            new_asset.validate().map_err(ApiError::BadRequest)?;
             let uploader = session.require_user_ref()?;
-            let mut tx = state.db_pool.begin().await?;
-            let asset = queries::assets::insert(
-                &mut *tx,
-                text_channel_ref.id,
-                uploader,
-                new_asset,
-            )
-            .await?;
-            count_and_check_limits(
-                state,
-                &mut tx,
-                text_channel_ref.id,
-                uploader,
-                &asset,
-            )
-            .await?;
-            state.asset_uploads.check_free_space(new_asset.size)?;
-            tx.commit().await?;
+            let asset =
+                insert(state, text_channel_ref.id, uploader, new_asset).await?;
             let (url, expires_at) = state.asset_urls.sign(
                 Operation::Upload,
                 asset.id,
@@ -89,6 +73,44 @@ pub async fn create(
             Ok(upload)
         }
     }
+}
+
+/// Store that a file is about to be uploaded to this host, if it is within the
+/// limits.
+async fn insert(
+    state: &AppState,
+    text_channel_id: TextChannelId,
+    uploader: &UserRef,
+    new_asset: &NewAsset,
+) -> ApiResult<Asset> {
+    new_asset.validate().map_err(ApiError::BadRequest)?;
+    let mut tx = state.db_pool.begin().await?;
+    let asset =
+        queries::assets::insert(&mut *tx, text_channel_id, uploader, new_asset)
+            .await?;
+    count_and_check_limits(state, &mut tx, text_channel_id, uploader, &asset)
+        .await?;
+    state.asset_uploads.check_free_space(new_asset.size)?;
+    tx.commit().await?;
+    Ok(asset)
+}
+
+/// Store a local file that someone sent elsewhere, such as in Signal, as if
+/// they had uploaded it here. Returns the ID to attach it with.
+pub async fn import(
+    state: &AppState,
+    text_channel_id: TextChannelId,
+    uploader: &UserRef,
+    new_asset: &NewAsset,
+    file: File,
+) -> ApiResult<AssetId> {
+    let asset = insert(state, text_channel_id, uploader, new_asset).await?;
+    let claim = state.asset_uploads.claim(asset.id)?;
+    let body = Body::new(reqwest::Body::from(file));
+    let part = state.asset_uploads.receive(claim, &asset, body).await?;
+    state.asset_storage.store(&asset, &part.path).await?;
+    queries::assets::complete(&*state.db_pool, asset.id).await?;
+    Ok(asset.id)
 }
 
 /// Count a new asset towards its uploader's daily limit, and check that it is

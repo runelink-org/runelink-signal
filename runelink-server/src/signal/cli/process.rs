@@ -100,6 +100,8 @@ impl Process {
         check_data_dir(config);
         Command::new(&config.command)
             .args(arguments)
+            // Or else Java can't use files with other characters in their names
+            .env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .kill_on_drop(true)
@@ -220,7 +222,6 @@ fn arguments(config: &Config) -> Vec<String> {
         "--receive-mode",
         "on-connection",
         "--no-receive-stdout",
-        "--ignore-attachments",
         "--ignore-avatars",
         "--ignore-stickers",
         "--ignore-stories",

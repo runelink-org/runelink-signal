@@ -5,7 +5,11 @@
 //! plain JSON-RPC socket, because only its HTTP event stream has IDs to
 //! continue from.
 
-use std::{error::Error as _, path::PathBuf, time::Duration};
+use std::{
+    error::Error as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use runelink_types::Host;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -15,7 +19,7 @@ use tokio::{
     time,
 };
 
-pub use envelope::{Event, Message, Reaction, Text};
+pub use envelope::{Event, File, Message, Reaction, Text};
 pub use events::{Events, count_missed};
 pub use groups::GroupUpdate;
 pub use process::{Process, run as run_process};
@@ -51,6 +55,25 @@ pub struct Config {
     /// The loopback port for its HTTP daemon, which anyone on this machine can
     /// connect to.
     pub port: u16,
+}
+
+impl Config {
+    /// Where signal-cli stores what it downloads for messages.
+    pub fn downloads(&self) -> PathBuf {
+        self.data_dir.join("attachments")
+    }
+
+    /// Where it stored the file with this ID, unless that isn't a file's name.
+    pub fn download(&self, id: &str) -> Option<PathBuf> {
+        let is_name = Path::new(id).file_name()? == id;
+        is_name.then(|| self.downloads().join(id))
+    }
+
+    /// Where this host leaves files for signal-cli to send. It is in the data
+    /// directory, as nobody else has access to that.
+    pub fn outgoing(&self) -> PathBuf {
+        self.data_dir.join("outgoing")
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,7 +156,8 @@ impl Client {
         *self.is_stopping.borrow()
     }
 
-    async fn stopping(&self) {
+    /// Wait until signal-cli is stopped for good.
+    pub async fn stopping(&self) {
         // Fails only without a sender, and this has it
         let _ = self.is_stopping.subscribe().wait_for(|stops| *stops).await;
     }
@@ -266,7 +290,7 @@ impl Client {
     /// Whether signal-cli can use an account that it doesn't list. It leaves
     /// one out if Signal couldn't be reached when it started, and tries again
     /// when a command names it, but then without the settings it was started
-    /// with, such as to ignore attachments. So it has to start again before the
+    /// with, such as to ignore stories. So it has to start again before the
     /// account is used.
     pub async fn has_account(&self, aci: Aci) -> Result<bool> {
         let params = json!({ "account": aci, "number": aci });

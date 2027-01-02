@@ -36,7 +36,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default)]
         quote: Option<String>,
-        /// Attach something of this content type, such as `image/jpeg`
+        /// Attach something made up of this content type, such as `image/png`
         #[arg(long)]
         #[serde(default)]
         attach: Vec<String>,
@@ -194,6 +194,8 @@ pub enum Fault {
     ReleaseEvents,
     /// Held events arrive with the latest first
     ReleaseEventsReversed,
+    /// signal-cli can't download what comes with the next message
+    LoseFiles,
     /// signal-cli can't reach Signal from now on
     Offline,
     /// signal-cli can reach Signal again
@@ -284,7 +286,7 @@ pub struct Message {
     pub expires_in: u32,
     /// The text that it quotes.
     pub quotes: Option<String>,
-    pub attachments: Vec<String>,
+    pub attachments: Vec<Attachment>,
     pub view_once: bool,
     /// The emoji that each person reacted with, by their handles.
     pub reactions: BTreeMap<String, String>,
@@ -292,6 +294,47 @@ pub struct Message {
     pub quote: Option<Quote>,
     #[serde(skip)]
     pub mention: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Attachment {
+    /// What signal-cli stores it as.
+    pub id: String,
+    pub content_type: String,
+    /// Photos have none.
+    pub name: Option<String>,
+    pub size: u64,
+    /// What is in it, if that is text.
+    pub text: Option<String>,
+}
+
+/// What signal-cli can't download has an ID that starts with this.
+pub const LOST: &str = "lost";
+
+/// Something made up that is supposed to be of a content type.
+pub fn made_up_file(content_type: &str) -> Vec<u8> {
+    match content_type {
+        "image/png" => include_bytes!("photo.png").into(),
+        _ => format!("A made-up {content_type}").into(),
+    }
+}
+
+impl Attachment {
+    fn made_up(content_type: String, is_lost: bool) -> Self {
+        let subtype = content_type.split('/').next_back().unwrap_or_default();
+        // As forwarded files do, the same ones share a download
+        let id = content_type.replace('/', "-");
+        let id = format!("{}{id}.{subtype}", if is_lost { LOST } else { "" });
+        let is_document = content_type.starts_with("application/");
+        let file = made_up_file(&content_type);
+        Self {
+            id,
+            name: is_document.then(|| format!("Document.{subtype}")),
+            size: file.len() as u64,
+            text: String::from_utf8(file).ok(),
+            content_type,
+        }
+    }
 }
 
 impl Message {
@@ -353,6 +396,7 @@ pub struct World {
     /// Whom the linked device tells that the person is typing.
     pub typing: Vec<Chat>,
     duplicates_next: bool,
+    loses_next_files: bool,
     last_delivery: u64,
     last_time: i64,
 }
@@ -621,6 +665,7 @@ impl World {
                     self.person(handle)?;
                 }
                 let chat = self.chat(&from, to.as_deref())?;
+                let is_lost = std::mem::take(&mut self.loses_next_files);
                 self.say(Message {
                     expires_in: self.expires_in(&chat),
                     chat,
@@ -630,7 +675,10 @@ impl World {
                     deleted: false,
                     quotes: quote.as_ref().map(|quote| quote.text.clone()),
                     quote,
-                    attachments: attach,
+                    attachments: attach
+                        .into_iter()
+                        .map(|kind| Attachment::made_up(kind, is_lost))
+                        .collect(),
                     view_once,
                     reactions: BTreeMap::new(),
                     mention,
@@ -856,6 +904,7 @@ impl World {
                         self.enqueue(envelope);
                     }
                 }
+                Fault::LoseFiles => self.loses_next_files = true,
                 Fault::Offline => self.is_offline = true,
                 Fault::Online => self.is_offline = false,
                 Fault::HideGroups => self.hides_groups = true,

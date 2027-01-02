@@ -68,6 +68,15 @@ impl AssetStorage for DiskStorage {
         }
     }
 
+    async fn copy_to(&self, asset: &Asset, path: &Path) -> ApiResult<()> {
+        match fs::copy(self.path(asset.id), path).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(ApiError::NotFound)
+            }
+            copied => copied.map(drop).map_err(storage_error),
+        }
+    }
+
     async fn delete(&self, asset_id: AssetId) -> ApiResult<()> {
         remove_file(&self.path(asset_id)).await
     }

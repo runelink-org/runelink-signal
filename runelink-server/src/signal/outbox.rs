@@ -18,7 +18,7 @@ use tokio::time::{sleep, timeout};
 use super::{
     Aci, RETRY_DELAY, Result, Signal,
     cli::{NewText, Outcome, Version},
-    notices, safety,
+    files, notices, safety,
 };
 use crate::{
     error::{ApiError, ApiResult},
@@ -32,6 +32,10 @@ use crate::{
 /// For how long, and how often, Signal's apps accept changes to a message.
 const MAX_CHANGE_AGE: Duration = Duration::DAY;
 const MAX_VERSIONS: usize = 11;
+
+/// The largest file that Signal's apps take, and the most for one message, as
+/// others wait while it is sent.
+const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
 const STOPPED: &str = "someone else may have this contact's phone number now";
 
@@ -107,10 +111,13 @@ pub async fn record(
              can't have others here",
         );
     }
-    if kind != OutboxKind::Delete && !message.attachments.is_empty() {
+    let has_files = !message.attachments.is_empty();
+    if kind == OutboxKind::Send
+        && message.attachments.iter().map(|it| it.size).sum::<u64>()
+            > MAX_FILE_BYTES
+    {
         return refuse(
-            "Files can't be sent to Signal from here, so send them from your \
-             phone",
+            "A message in Signal can only have files of up to 100 MiB in total",
         );
     }
     if kind == OutboxKind::Send && replies_to_notice(message) {
@@ -138,6 +145,9 @@ pub async fn record(
             now,
         )
         .await?;
+        if has_files {
+            queries::signal::set_rewritten(&mut *conn, message.id).await?;
+        }
     } else {
         if kind == OutboxKind::Delete
             && queries::signal::is_unsent(&mut *conn, message.id).await?
@@ -171,12 +181,15 @@ pub async fn record(
                 return refuse("Signal only allows ten edits of a message");
             }
             OutboxKind::Edit
-                if queries::signal::is_rewritten(&mut *conn, message.id)
+                if has_files
+                    || queries::signal::is_rewritten(
+                        &mut *conn, message.id,
+                    )
                     .await? =>
             {
                 return refuse(
-                    "Signal has this message without what was added here, such \
-                     as names, so edit it on your phone",
+                    "Messages with files, or with something that this host \
+                     added, such as names, can only be edited on your phone",
                 );
             }
             _ => {}
@@ -199,6 +212,7 @@ fn replies_to_notice(message: &Message) -> bool {
 
 /// Sends what is in the outbox, for as long as the host runs.
 pub(super) async fn run(state: &AppState, signal: &Signal) {
+    files::clear_outgoing(signal);
     loop {
         match send_next(state, signal).await {
             Ok(true) => {}
@@ -319,6 +333,12 @@ async fn send(
         quote = versions.last().copied();
     }
     drop(conn);
+    let files =
+        files::export(state, signal, item.id, &message.attachments).await;
+    // Trying again would keep others waiting
+    let Ok(files) = files else {
+        return Ok(Outcome::Refused("its files couldn't be read"));
+    };
     let version = match item.kind {
         OutboxKind::Send => {
             // signal-cli only takes times in the past, and it was now
@@ -339,6 +359,8 @@ async fn send(
     let new = NewText {
         chat: &item.chat,
         text,
+        files: &files.paths,
+        file_bytes: files.bytes,
         quote,
         version,
     };

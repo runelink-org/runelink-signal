@@ -152,17 +152,17 @@ pub fn message(world: &World, message: &Message) -> Value {
         let attachments = message
             .attachments
             .iter()
-            .map(|content_type| {
+            .map(|attachment| {
                 json!({
-                    "contentType": content_type,
-                    "filename": null,
-                    "id": "simulated",
-                    "size": 1024,
+                    "contentType": attachment.content_type,
+                    "filename": attachment.name,
+                    "id": attachment.id,
+                    "size": attachment.size,
                     "width": null,
                     "height": null,
                     "caption": null,
                     "uploadTimestamp": message.sent_at[0],
-                    "isVoiceNote": content_type.starts_with("audio/"),
+                    "isVoiceNote": attachment.content_type.starts_with("audio/"),
                 })
             })
             .collect::<Vec<_>>();

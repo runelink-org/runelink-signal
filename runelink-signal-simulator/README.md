@@ -21,7 +21,7 @@ The person whose account it is has the handle `me`. Their contacts are `ben`, `c
 signal-simulator act say ben "Hi there"
 signal-simulator act say cara "Who is in?" --to Climbing
 signal-simulator act say me "From my phone" --to ben --quote "Hi there"
-signal-simulator act say eve "Look" --to Climbing --attach image/jpeg
+signal-simulator act say eve "Look" --to Climbing --attach image/png
 signal-simulator act edit ben "Hi there" "Hello there"
 signal-simulator act react me "Hello there" 👍
 signal-simulator act delete ben "Hello there"
@@ -40,6 +40,7 @@ signal-simulator act unlink
 - `crash`, `crash_before_send`, `crash_after_send`: signal-cli stops, now or around the next send.
 - `slow_send`, `rate_limit`, `network_failure`, `unregistered`, `partial_send`: what happens to the next send.
 - `drop_events`, `duplicate_event`: event streams close, or the next event arrives twice.
+- `lose_files`: signal-cli can't download what comes with the next message.
 - `offline`, `online`: signal-cli can't reach Signal, or can again. It leaves the account out if it starts offline.
 - `hold_events`, then `release_events` or `release_events_reversed`: events arrive late, or in the wrong order.
 
@@ -54,7 +55,7 @@ Everything here comes from the source and the JSON schemas of signal-cli 0.14.11
 - [ ] `finishLink` fails with "Link request timed out, please try again." if nobody scans the code.
 - [ ] `listAccounts` gives each account's `aci`, and commands take it as `account`.
 - [ ] After the phone removes the device, the account leaves `listAccounts` within a minute or so, commands that name it fail with code -32602, and the event stream only goes quiet.
-- [ ] An account that couldn't reach Signal at startup is missing from `listAccounts`, but a command that names it tries again. It then downloads attachments, whatever it was started with.
+- [ ] An account that couldn't reach Signal at startup is missing from `listAccounts`, but a command that names it tries again. It then downloads avatars, stickers, and stories, whatever it was started with.
 - [ ] With `--trust-new-identities on-first-use`, also an account that was just linked trusts everyone's first key, but no later one.
 
 ### Events
@@ -70,7 +71,9 @@ Everything here comes from the source and the JSON schemas of signal-cli 0.14.11
 - [ ] Group changes arrive with `groupInfo.type` as `UPDATE`, and `listGroups` already has the change by then. So does `listContacts` for a changed timer.
 - [ ] Changed contacts arrive as a `syncMessage` with a `type`.
 - [ ] Reading on the phone arrives as `readMessages`, which may only name the latest message.
-- [ ] With `--ignore-attachments`, view-once media is never downloaded. Text over 2 KB arrives cut, with an attachment of type `text/x-signal-plain`.
+- [ ] Before an event arrives, everything that came with it is in `attachments` in the data directory, under its `id`, view-once media too. What couldn't be downloaded is missing there.
+- [ ] Text over 2 KB comes with an attachment of type `text/x-signal-plain`, and is whole if that could be downloaded.
+- [ ] An edit of a message with files has those again.
 - [ ] Mentions are one U+FFFC character each, with places in UTF-16 units.
 - [ ] Messages that can't be decrypted arrive as an event with an `exception`.
 - [ ] A message from someone whose new key isn't trusted arrives as an event with an `UntrustedIdentityException`, and as itself once `trust` was run. A blocked contact's messages don't arrive.
@@ -79,6 +82,7 @@ Everything here comes from the source and the JSON schemas of signal-cli 0.14.11
 
 - [ ] `send` takes a `timestamp` in the past, and that names the message for everyone.
 - [ ] `editTimestamp` and `targetTimestamp` take the time of the latest version, also for `sendReaction`.
+- [ ] `attachments` takes paths, and the files keep their names. Other commands still get answers during a long upload.
 - [ ] An edit keeps the quote only if it is sent again.
 - [ ] Results have one entry for each recipient, without the person's own devices.
 - [ ] If nobody got it, the command fails with the results in `error.data.response`: code -4 if no key was trusted, -5 if all were rate limited, and otherwise -1, even for network failures.

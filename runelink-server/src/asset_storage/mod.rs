@@ -60,6 +60,10 @@ pub trait AssetStorage: Debug + Send + Sync {
     /// The size of an asset's file, or `None` if it isn't stored.
     async fn size(&self, asset_id: AssetId) -> ApiResult<Option<u64>>;
 
+    /// Copy an asset's file to a new file at `path`. Fails with `NotFound` if it
+    /// isn't stored.
+    async fn copy_to(&self, asset: &Asset, path: &Path) -> ApiResult<()>;
+
     /// Delete the file of an asset, if it is stored.
     async fn delete(&self, asset_id: AssetId) -> ApiResult<()>;
 

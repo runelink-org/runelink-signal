@@ -2,6 +2,7 @@
 //! `runelink-signal-simulator`.
 
 use std::{
+    fs,
     net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -21,7 +22,12 @@ use runelink_types::{
 use serde_json::{Value, json};
 use tokio::time::{self, Instant};
 
-use crate::{TIMEOUT, host::TestHost, reactions::set_reaction, user::TestUser};
+use crate::{
+    TIMEOUT,
+    host::TestHost,
+    reactions::set_reaction,
+    user::{TestUser, http_client},
+};
 
 mod safety;
 
@@ -190,6 +196,26 @@ impl Setup {
         let status =
             wait_for("linking", async || link.try_wait().unwrap()).await;
         assert!(status.success());
+    }
+
+    fn signal_dir(&self) -> PathBuf {
+        self.adapter.dir().join("signal-cli")
+    }
+
+    /// The name, content type, and text of each file of a message.
+    async fn files(&self, message: &Message) -> Vec<(String, String, String)> {
+        let ids = message.attachments.iter().map(|asset| asset.id).collect();
+        let host = &self.adapter.host;
+        let urls = self.me.asset_urls(host, ids, false).await.unwrap();
+        let mut files = Vec::new();
+        for asset in &message.attachments {
+            let url = urls.iter().find(|url| url.asset_id == asset.id);
+            let response = http_client().get(&url.unwrap().url).send().await;
+            let text = response.unwrap().text().await.unwrap();
+            let (name, kind) = (asset.name.clone(), &asset.content_type);
+            files.push((name, kind.clone(), text));
+        }
+        files
     }
 
     /// Waits for the group with this title, or for the one-to-one chat with
@@ -562,7 +588,7 @@ async fn signal_messages_arrive() {
     // Only what can be shown is stored
     let climbing = setup.chat("Climbing").await;
     for message in [
-        json!({ "text": "Look", "attach": ["image/jpeg"] }),
+        json!({ "text": "Yes!", "attach": ["text/x-signal-plain"] }),
         json!({ "text": "", "attach": ["image/jpeg"], "view_once": true }),
         json!({ "text": "Thanks @", "mention": "cara" }),
     ] {
@@ -578,7 +604,7 @@ async fn signal_messages_arrive() {
         .wait_for_texts(
             &climbing,
             &[
-                "Look\n[Photo: open Signal to view it]",
+                "Yes!\n[This message is longer: open Signal to read all of it]",
                 "[View-once media: open Signal on your phone to view it]",
                 "Thanks @Cara Mock",
             ],
@@ -1088,4 +1114,152 @@ async fn signal_reactions_go_both_ways() {
     set_reaction(&setup.me, &notice, "👍", true)
         .await
         .unwrap_err();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_files_arrive() {
+    let setup = Setup::new().await;
+    let signal = &setup.signal;
+    let file = |name: &str, kind: &str| {
+        (name.into(), kind.into(), format!("A made-up {kind}"))
+    };
+    signal
+        .act(json!({
+            "action": "say", "from": "ben", "text": "Look",
+            "attach": ["image/jpeg", "application/pdf"],
+        }))
+        .await;
+    let ben = setup.chat("Ben Sample").await;
+    let look = setup.wait_for_message(&ben, "Look").await;
+    let files = [
+        file("photo.jpeg", "image/jpeg"),
+        file("Document.pdf", "application/pdf"),
+    ];
+    assert_eq!(setup.files(&look).await, files);
+
+    // They stay when the text is edited
+    signal
+        .act(json!({
+            "action": "edit", "from": "ben", "old": "Look", "new": "See",
+        }))
+        .await;
+    let see = setup.wait_for_message(&ben, "See").await;
+    assert_eq!(see.attachments, look.attachments);
+
+    // signal-cli only has one download for both of these
+    for to in ["Climbing", "ben"] {
+        signal
+            .act(json!({
+                "action": "say", "from": "me", "to": to, "text": "",
+                "attach": ["audio/aac"],
+            }))
+            .await;
+    }
+    let climbing = setup.chat("Climbing").await;
+    let files = [file("voice message.aac", "audio/aac")];
+    let voice = setup.wait_for_message(&climbing, "").await;
+    assert_eq!(setup.files(&voice).await, files);
+    let voice = setup.wait_for_message(&ben, "").await;
+    assert_eq!(setup.files(&voice).await, files);
+    assert_eq!(
+        voice.author.map(UserRef::from),
+        Some(setup.me.user_ref.clone())
+    );
+
+    signal
+        .act(json!({
+            "action": "say", "from": "ben", "text": "Only for you",
+            "attach": ["image/jpeg"], "view_once": true,
+        }))
+        .await;
+    signal.fault("lose_files").await;
+    signal
+        .act(json!({
+            "action": "say", "from": "ben", "text": "Gone",
+            "attach": ["video/mp4"],
+        }))
+        .await;
+    signal
+        .act(json!({ "action": "delete", "from": "ben", "text": "See" }))
+        .await;
+    let texts = [
+        "",
+        "Only for you\n[View-once media: open Signal on your phone to view it]",
+        "Gone\n[Video: open Signal to view it]",
+    ];
+    setup.wait_for_texts(&ben, &texts).await;
+    let messages = setup.messages(&ben).await.unwrap();
+    let files = messages.iter().flat_map(|message| &message.attachments);
+    assert_eq!(files.count(), 1);
+    let host = &setup.adapter.host;
+    let ids = look.attachments.iter().map(|asset| asset.id).collect();
+    assert_eq!(setup.me.asset_urls(host, ids, false).await.unwrap(), []);
+    let view_once = setup.signal_dir().join("attachments/image-jpeg.jpeg");
+    assert!(!view_once.exists());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, so make test-e2e runs it"]
+async fn signal_files_are_sent() {
+    let setup = Setup::new().await;
+    setup.wait_until_connected().await;
+    let signal = &setup.signal;
+    let climbing = setup.chat("Climbing").await;
+    let channel = climbing.text_channel_ref();
+    let me = &setup.me;
+    let files = [
+        me.upload(&channel, "One").await,
+        me.upload(&channel, "Two").await,
+    ];
+    let ids = files.iter().map(|file| file.id).collect();
+    let sent = me.send_attachments(&channel, ids).await.unwrap();
+    let message = signal.wait_for_message("").await;
+    for (file, text) in files.iter().zip(["One", "Two"]) {
+        let attachments = message["attachments"].as_array().unwrap();
+        let mut attachments = attachments.iter();
+        assert!(attachments.any(|attachment| {
+            attachment["name"] == file.name && attachment["text"] == text
+        }));
+    }
+
+    // Signal's apps could lose the files
+    let update = |body: Option<&str>, attachments| MessageUpdate {
+        body: body.map(String::from),
+        metadata: None,
+        attachments,
+        expected_updated_at: sent.updated_at,
+    };
+    for message_update in [
+        update(Some("Two files"), None),
+        update(Some("No files"), Some(Vec::new())),
+    ] {
+        let request = ClientWsRequest::MessagesUpdate {
+            message_ref: sent.to_ref(),
+            message_update,
+        };
+        me.request(request).await.unwrap_err();
+    }
+
+    signal.fault("crash_before_send").await;
+    let file = me.upload(&channel, "Three").await;
+    me.send_attachments(&channel, vec![file.id]).await.unwrap();
+    setup
+        .wait_for_message(
+            &climbing,
+            "This message may not have been sent. Check on your phone before \
+             you try again.",
+        )
+        .await;
+    signal.say("ben", "Hi").await;
+    let ben = setup.chat("Ben Sample").await;
+    setup.wait_for_texts(&ben, &["Hi"]).await;
+    setup.delete(&sent).await;
+    wait_for("the deletion in Signal", async || {
+        let state = signal.state().await;
+        (state["messages"][0]["deleted"] == true).then_some(())
+    })
+    .await;
+    let outgoing = fs::read_dir(setup.signal_dir().join("outgoing"));
+    assert_eq!(outgoing.unwrap().count(), 0);
 }

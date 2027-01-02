@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     fs, io,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -33,7 +33,7 @@ use tokio::{
 use crate::{
     commands::{Failure, INVALID_PARAMS, Outcome},
     service::{Account, Receive, Received, Run},
-    world::Order,
+    world::{LOST, Order, made_up_file},
 };
 
 /// How many events signal-cli keeps.
@@ -53,8 +53,6 @@ pub struct DaemonArgs {
     receive_mode: String,
     #[arg(long)]
     no_receive_stdout: bool,
-    #[arg(long)]
-    ignore_attachments: bool,
     #[arg(long)]
     ignore_avatars: bool,
     #[arg(long)]
@@ -80,8 +78,9 @@ struct DaemonState {
     account: Option<Account>,
     /// An account that couldn't be loaded, as Signal can't be reached.
     unloaded: Option<Account>,
-    /// signal-cli downloads attachments if a command loaded the account.
-    downloads_attachments: bool,
+    /// signal-cli forgets what it was told to ignore if a command loaded the
+    /// account.
+    downloads_avatars: bool,
     events: VecDeque<(u64, String)>,
     readers: usize,
 }
@@ -118,7 +117,7 @@ impl Daemon {
                 state.unloaded.take_if(|account| is_account(account, asked))
             {
                 state.account = Some(account);
-                state.downloads_attachments = true;
+                state.downloads_avatars = true;
             }
         }
         self.account().filter(|account| is_account(account, asked))
@@ -263,11 +262,10 @@ async fn receive(daemon: Shared) {
         for delivery in received.deliveries {
             let sequence = *daemon.last_event.borrow() + 1;
             let mut state = daemon.state();
-            let has_attachments = delivery.envelope["envelope"]["dataMessage"]
-                .get("attachments")
-                .is_some();
-            if has_attachments && state.downloads_attachments {
-                fs::write(daemon.data_dir.join("attachment"), "simulated")
+            download_attachments(&daemon.data_dir, &delivery.envelope)
+                .expect("the data directory should be writable");
+            if state.downloads_avatars {
+                fs::create_dir_all(daemon.data_dir.join("avatars"))
                     .expect("the data directory should be writable");
             }
             state
@@ -281,6 +279,31 @@ async fn receive(daemon: Shared) {
             acknowledged = delivery.id;
         }
     }
+}
+
+/// Stores what came with a message, before anyone hears of it.
+fn download_attachments(data_dir: &Path, event: &Value) -> io::Result<()> {
+    let envelope = &event["envelope"];
+    let sent = &envelope["syncMessage"]["sentMessage"];
+    for message in [
+        &envelope["dataMessage"],
+        &envelope["editMessage"]["dataMessage"],
+        sent,
+        &sent["editMessage"]["dataMessage"],
+    ] {
+        let attachments = message["attachments"].as_array();
+        for attachment in attachments.into_iter().flatten() {
+            let id = attachment["id"].as_str().unwrap_or_default();
+            let content_type = attachment["contentType"].as_str();
+            if !id.starts_with(LOST) {
+                let dir = data_dir.join("attachments");
+                fs::create_dir_all(&dir)?;
+                let file = made_up_file(content_type.unwrap_or_default());
+                fs::write(dir.join(id), file)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

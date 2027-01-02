@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use runelink_types::{
-    UserRef,
+    Message as StoredMessage, UserRef,
     dm_channel::{DmChannel, DmChannelRole},
     message::{MessageContent, MessageId, MessageUpdate, NewMessage},
     reaction::ReactionChange,
@@ -20,7 +20,7 @@ use super::{
     Aci, Result, Signal,
     cli::{Message, Reaction, Text},
     conversations::{self, user_ref},
-    markdown, shorten,
+    files, markdown, shorten,
 };
 use crate::{
     auth::Authorization,
@@ -45,7 +45,7 @@ const CUT_OFF: &str = "\n[Cut off: open Signal to read all of it]";
 pub struct Import {
     /// How Signal names the message from now on.
     keys: Vec<MessageKey>,
-    /// Whether it is stored with more than Signal has.
+    /// Whether it is stored with something else than Signal has, or with files.
     is_rewritten: bool,
     expires_at: Option<OffsetDateTime>,
 }
@@ -59,7 +59,8 @@ impl Import {
         });
         Self {
             keys,
-            is_rewritten: body != message.text.body,
+            is_rewritten: body != message.text.body
+                || !message.files.is_empty(),
             expires_at,
         }
     }
@@ -325,8 +326,13 @@ async fn create(
     if message.author != aci {
         conversations::create_user(state, signal, aci, message.author).await?;
     }
+    let author = user(state, signal, aci, message.author);
+    let text_channel_id = dm_channel.text_channel_id;
+    let (attachments, missing) =
+        files::import(state, signal, text_channel_id, &author, &message.files)
+            .await;
     let (reply_to, body) =
-        content(state, signal, aci, dm_channel, &message).await?;
+        content(state, signal, aci, dm_channel, &message, missing).await?;
     let import = Import::new(keys, &message, &body);
     let expires = import.expires_at.is_some();
     let sent_at = i128::from(message.sent_at.max(0)) * 1_000_000;
@@ -335,18 +341,18 @@ async fn create(
     let sent_at = OffsetDateTime::from_unix_timestamp_nanos(sent_at)
         .map_or(now, |sent_at| sent_at.min(now));
     let new_message = NewMessage {
-        author: user(state, signal, aci, message.author),
+        author,
         body,
         reply_to,
         metadata: None,
-        attachments: Vec::new(),
+        attachments,
         idempotency_key: None,
         profile_id: None,
         displayed_created_at: Some(sent_at),
     };
     state
         .actors
-        .import_message(dm_channel.text_channel_id, new_message, import)
+        .import_message(text_channel_id, new_message, import)
         .await?;
     if expires {
         signal.expirations.notify_one();
@@ -364,17 +370,15 @@ async fn update(
     message: Message,
 ) -> Result<()> {
     let pool = &state.db_pool;
-    let (_, body) = content(state, signal, aci, dm_channel, &message).await?;
+    // An edit has the files again, but doesn't change them
+    let stored = find(state, message_id).await?.attachments.len();
+    let missing = message.files.iter().skip(stored);
+    let missing = missing.map(|file| file.placeholder).collect();
+    let (_, body) =
+        content(state, signal, aci, dm_channel, &message, missing).await?;
     let latest = queries::signal::latest_version(pool, message_id).await?;
     loop {
-        let mut conn = pool.acquire().await.map_err(ApiError::from)?;
-        let stored = queries::messages::get_by_id(
-            &mut *conn,
-            state.config.public_host(),
-            message_id,
-        )
-        .await?;
-        drop(conn);
+        let stored = find(state, message_id).await?;
         let is_deleted =
             matches!(stored.content, MessageContent::Deleted { .. });
         // An older edit that arrives late changes nothing
@@ -410,14 +414,25 @@ async fn update(
     }
 }
 
+async fn find(
+    state: &AppState,
+    message_id: MessageId,
+) -> ApiResult<StoredMessage> {
+    let mut conn = state.db_pool.acquire().await?;
+    let host = state.config.public_host();
+    queries::messages::get_by_id(&mut *conn, host, message_id).await
+}
+
 /// Which message it replies to, and its text, in which a quote of a message
-/// that this host doesn't have comes first.
+/// that this host doesn't have comes first, and lines for what is `missing`
+/// last.
 async fn content(
     state: &AppState,
     signal: &Signal,
     aci: Aci,
     dm_channel: &DmChannel,
     message: &Message,
+    missing: Vec<&'static str>,
 ) -> Result<(Option<MessageId>, String)> {
     let mut mentioned = message.text.mentioned().collect::<Vec<_>>();
     let mut reply_to = None;
@@ -440,7 +455,8 @@ async fn content(
     };
     let mut lines = vec![text(&message.text, message.author == aci)];
     lines.retain(|text| !text.trim().is_empty());
-    lines.extend(message.placeholders.iter().map(|line| line.to_string()));
+    let placeholders = message.placeholders.iter().chain(&missing);
+    lines.extend(placeholders.map(|line| line.to_string()));
     let mut body = lines.join("\n");
     if let Some(quote) = &message.quote
         && reply_to.is_none()

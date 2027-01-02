@@ -10,6 +10,7 @@
 //! - [`receive`] applies what happens in Signal, in order, for which
 //!   [`messages`] has the messages, and [`reading`] what was read on the phone.
 //! - [`outbox`] sends what the person does here.
+//! - [`files`] moves files between signal-cli and this host's storage.
 //! - [`typing`] passes on who is typing, both ways.
 //! - [`notices`] is what this host itself tells the person, and [`safety`]
 //!   asks them about safety numbers that changed.
@@ -38,6 +39,7 @@ pub mod changes;
 pub mod cli;
 mod config;
 mod conversations;
+mod files;
 mod link;
 mod markdown;
 mod messages;

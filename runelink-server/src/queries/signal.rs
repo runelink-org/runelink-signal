@@ -633,7 +633,8 @@ pub async fn get_versions(
     .await?)
 }
 
-/// Remember that this host stores more of a message than Signal has.
+/// Remember that this host stores something else of a message than Signal has,
+/// or files with it, so that an edit here must not be sent.
 pub async fn set_rewritten(
     executor: impl PgExecutor<'_>,
     message_id: MessageId,

@@ -38,8 +38,7 @@ pub fn parse_any_emoji(emoji: &str) -> ApiResult<&str> {
     const MAX_CHARS: usize = 10;
     // Where Unicode adds emoji, and the older symbols that new ones can be
     // joined with
-    let is_symbol =
-        |c| matches!(c, '\u{2190}'..='\u{27bf}' | '\u{1f000}'..='\u{1ffff}');
+    let is_symbol = |c| matches!(c, '\u{2190}'..='\u{27bf}' | '\u{2b00}'..='\u{2bff}' | '\u{1f000}'..='\u{1ffff}');
     // What joins them, and what makes an older symbol an emoji
     let is_part = |c| is_symbol(c) || matches!(c, '\u{200d}' | '\u{fe0f}');
     match parse_emoji(emoji) {

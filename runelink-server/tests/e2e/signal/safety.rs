@@ -303,30 +303,21 @@ async fn signal_messages_wait_for_the_home_host() {
     setup.wait_for_texts(&cara, &["First", "Second"]).await;
 }
 
-/// signal-cli forgets to leave attachments alone if a command makes it load
-/// the account, which it can't while it is offline.
+/// signal-cli forgets what it was told to ignore if a command makes it load the
+/// account, which it can't while it is offline.
 #[tokio::test]
 #[ignore = "requires PostgreSQL, so make test-e2e runs it"]
-async fn signal_media_is_never_stored() {
+async fn signal_cli_keeps_its_settings() {
     let setup = Setup::new().await;
     let signal = &setup.signal;
     signal.fault("offline").await;
     signal.fault("crash").await;
     time::sleep(Duration::from_secs(5)).await;
-    signal
-        .act(json!({
-            "action": "say", "from": "ben", "text": "Only for you",
-            "attach": ["image/jpeg"], "view_once": true,
-        }))
-        .await;
+    signal.say("ben", "Hi").await;
     signal.fault("online").await;
     let ben = setup.chat("Ben Sample").await;
-    let texts = [
-        "Only for you\n[View-once media: open Signal on your phone to view it]",
-    ];
-    setup.wait_for_texts(&ben, &texts).await;
-    let attachment = setup.adapter.dir().join("signal-cli/attachment");
-    assert!(!attachment.exists());
+    setup.wait_for_texts(&ben, &["Hi"]).await;
+    assert!(!setup.signal_dir().join("avatars").exists());
 }
 
 /// What contacts write shows as it is, however it looks as Markdown.
@@ -469,10 +460,7 @@ async fn signal_replies_keep_names_private() {
             json!({ "text": "Tell @", "mention": "cara" }),
             "Tell @Annoying Cara",
         ),
-        (
-            json!({ "text": "Look", "attach": ["image/jpeg"] }),
-            "Look\n[Photo: open Signal to view it]",
-        ),
+        (json!({ "text": "Look", "attach": ["image/jpeg"] }), "Look"),
         (json!({ "text": "Plain" }), "Plain"),
     ] {
         let mut say =
@@ -485,15 +473,6 @@ async fn signal_replies_keep_names_private() {
         let is_refused = setup.is_edit_refused(&message, "Changed").await;
         assert_eq!(is_refused, text != "Plain", "{text}");
     }
-
-    // Files would be lost without a word
-    let channel = climbing.text_channel_ref();
-    let file = setup.me.upload(&channel, "A secret").await;
-    setup
-        .me
-        .send_attachments(&channel, vec![file.id])
-        .await
-        .unwrap_err();
 }
 
 /// signal-cli writes to whoever has a contact's number once their account is

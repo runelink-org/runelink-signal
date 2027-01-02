@@ -2,14 +2,16 @@
 //! adapter uses are here, and wrong parameters are refused, so that a mistake
 //! doesn't pass unnoticed.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
     shapes,
-    world::{Chat, Fault, Group, ME, Message, Person, Quote, World},
+    world::{
+        Attachment, Chat, Fault, Group, ME, Message, Person, Quote, World,
+    },
 };
 
 const USER_ERROR: i64 = -1;
@@ -18,6 +20,7 @@ const UNTRUSTED_KEY_ERROR: i64 = -4;
 const RATE_LIMIT_ERROR: i64 = -5;
 const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Failure {
@@ -314,9 +317,14 @@ impl World {
             }
             (timestamp, _) => timestamp.unwrap_or(now),
         };
-        if params.message.is_empty() {
+        if params.message.is_empty() && params.attachments.is_empty() {
             return Err(Failure::user("Message is empty"));
         }
+        let attachments = params
+            .attachments
+            .iter()
+            .map(read_attachment)
+            .collect::<Result<_, _>>()?;
         let (result, reached) = self.sent(&chat, sent_at, fault);
         if !reached {
             return result;
@@ -351,7 +359,7 @@ impl World {
             deleted: false,
             quotes: quote.as_ref().map(|quote| quote.text.clone()),
             quote,
-            attachments: Vec::new(),
+            attachments,
             view_once: false,
             reactions: BTreeMap::new(),
             mention: None,
@@ -556,12 +564,33 @@ impl World {
     }
 }
 
+/// signal-cli names a file by its path, and guesses what it is from that.
+fn read_attachment(path: &PathBuf) -> Result<Attachment, Failure> {
+    let file = fs::read(path).map_err(|error| {
+        let path = path.display();
+        Failure::new(
+            INTERNAL_ERROR,
+            format!("{path}: {error} (AttachmentInvalidException)"),
+        )
+    })?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok(Attachment {
+        id: String::new(),
+        content_type: String::new(),
+        name: Some(name.into()),
+        size: file.len() as u64,
+        text: String::from_utf8(file).ok(),
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Send {
     #[serde(flatten)]
     target: Target,
     message: String,
+    #[serde(default)]
+    attachments: Vec<PathBuf>,
     timestamp: Option<i64>,
     edit_timestamp: Option<i64>,
     quote_timestamp: Option<i64>,

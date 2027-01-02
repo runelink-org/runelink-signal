@@ -1,7 +1,7 @@
 use std::{fmt, path::Path, time::Duration};
 
 use async_trait::async_trait;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt};
 use reqwest::{
     Client, RequestBuilder, Response, StatusCode,
     header::{
@@ -15,7 +15,7 @@ use runelink_types::{
 };
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use serde::Deserialize;
-use tokio::fs::File;
+use tokio::{fs::File, io::AsyncWriteExt};
 use url::Url;
 
 use super::{
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     asset_urls::{self, DOWNLOAD_URL_LIFETIME},
-    error::ApiResult,
+    error::{ApiError, ApiResult},
 };
 
 /// How long a request may take, not counting the time to send a file.
@@ -33,8 +33,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the URLs of the host's own requests work for.
 const REQUEST_URL_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
-/// The slowest that a file may be sent, in bytes per second.
-const MIN_UPLOAD_SPEED: u64 = 100_000;
+/// The slowest that a file may be sent or read, in bytes per second.
+const MIN_SPEED: u64 = 100_000;
 
 /// A bucket of an S3-compatible service.
 #[derive(Clone, Deserialize)]
@@ -101,7 +101,7 @@ impl S3Storage {
 impl AssetStorage for S3Storage {
     async fn store(&self, asset: &Asset, path: &Path) -> ApiResult<()> {
         let file = File::open(path).await.map_err(storage_error)?;
-        let time_to_send = Duration::from_secs(asset.size / MIN_UPLOAD_SPEED);
+        let time_to_send = Duration::from_secs(asset.size / MIN_SPEED);
         let url = self
             .bucket
             .put_object(Some(&self.credentials), &asset.id.to_string())
@@ -137,6 +137,23 @@ impl AssetStorage for S3Storage {
             .and_then(|size| size.to_str().ok()?.parse().ok())
             .map(Some)
             .ok_or_else(|| storage_error("a file's size is missing"))
+    }
+
+    async fn copy_to(&self, asset: &Asset, path: &Path) -> ApiResult<()> {
+        let url = self
+            .bucket
+            .get_object(Some(&self.credentials), &asset.id.to_string())
+            .sign(REQUEST_URL_LIFETIME);
+        let time_to_read = Duration::from_secs(asset.size / MIN_SPEED);
+        let request = self.client.get(url).timeout(TIMEOUT + time_to_read);
+        let response = send(request).await?.ok_or(ApiError::NotFound)?;
+        let mut file = File::create(path).await.map_err(storage_error)?;
+        let mut chunks = response.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|e| storage_error(e.without_url()))?;
+            file.write_all(&chunk).await.map_err(storage_error)?;
+        }
+        file.flush().await.map_err(storage_error)
     }
 
     async fn delete(&self, asset_id: AssetId) -> ApiResult<()> {

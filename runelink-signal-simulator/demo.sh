@@ -86,7 +86,7 @@ wait_for "$SIGNAL_SIMULATOR/state" 'is_linked":true'
 act say ben "Hey, are you coming climbing tomorrow?"
 act say me "Yes, what time?" --to ben
 act say ben "Ten at the wall" --quote "Yes, what time?"
-act say cara "Here's the topo" --attach image/jpeg
+act say cara "Here's the topo" --attach image/png
 act say ben "Who's in for tomorrow?" --to Climbing
 act say cara "Me!" --to Climbing --quote "Who's in for tomorrow?"
 act say eve "Can someone lend me shoes? @" --to Climbing --mention cara
