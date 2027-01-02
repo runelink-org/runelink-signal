@@ -3,7 +3,6 @@
 
 use std::{
     fs,
-    net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
@@ -24,7 +23,7 @@ use tokio::time::{self, Instant};
 
 use crate::{
     TIMEOUT,
-    host::TestHost,
+    host::{TestHost, free_port},
     reactions::set_reaction,
     user::{TestUser, http_client},
 };
@@ -469,11 +468,6 @@ impl TestHost {
 fn simulator() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_runelink-server"))
         .with_file_name("signal-simulator")
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 async fn wait_for<T>(

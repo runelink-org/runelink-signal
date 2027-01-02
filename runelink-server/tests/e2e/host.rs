@@ -3,7 +3,8 @@ use std::{
     io::Write,
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{self, Child, Command},
+    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::Duration,
 };
@@ -19,6 +20,21 @@ use crate::TIMEOUT;
 
 pub const MAX_ASSET_BYTES: u64 = 60_000;
 pub const MAX_DAILY_UPLOAD_BYTES: u64 = 100_000;
+
+/// A loopback port that is free, and stays so until something uses it, or while
+/// it restarts. Systems give connections higher ports than these, other tests
+/// get other ones, and other test runs start elsewhere.
+pub fn free_port() -> u16 {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let offset = (process::id() * 100 + count) % 20_000;
+        let port = (12_000 + offset) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
 
 /// A `runelink-server` process that runs one host on a free loopback port,
 /// with a new database. Dropping it, even in a panic, stops the process and
@@ -61,11 +77,7 @@ impl TestHost {
         settings: impl FnOnce(&Host, &Path) -> String,
         env: Vec<(String, String)>,
     ) -> Self {
-        // The port is free again once this listener drops
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap()
-            .port();
+        let port = free_port();
         let database = format!("runelink_e2e_{}", Uuid::new_v4().simple());
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&database);
         // Created first, so that it cleans up if anything below panics
